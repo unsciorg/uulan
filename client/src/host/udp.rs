@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,8 @@ pub struct Udp {
     backlog: AtomicI64,
     pace_mbps: AtomicU64,
     audio_seq: AtomicU64,
+    /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
+    small: AtomicBool,
     pub stats: Stats,
     /// Viewer telemetry for the session's rate control: (token, report).
     telemetry: Mutex<VecDeque<(u32, Report)>>,
@@ -82,10 +84,24 @@ pub struct Udp {
 /// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
 const RTX_DEDUPE_US: u64 = 5_000;
 
+/// SO_EXCLUSIVEADDRUSE: nobody else gets this port while we have it, not even with SO_REUSEADDR
+/// (which uulan up to 0.5.0 sets).
+fn exclusive(s: &socket2::Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+    let on = 1i32.to_ne_bytes();
+    if unsafe { setsockopt(SOCKET(s.as_raw_socket() as usize), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&on)) } != 0 {
+        super::log(format!("udp: SO_EXCLUSIVEADDRUSE: {}", std::io::Error::last_os_error()));
+    }
+}
+
 impl Udp {
     pub fn bind(port: u16) -> Result<Arc<Udp>> {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        let _ = s.set_reuse_address(true);
+        // No SO_REUSEADDR: on Windows it lets two sockets hold the same UDP port, and all packets
+        // then go to one of them (the older). A second host must fail here, not stream into
+        // nothing: the viewer's UdpHello never reached it and its picture stayed black.
+        exclusive(&s);
         let _ = s.set_send_buffer_size(4 << 20);
         let _ = s.set_recv_buffer_size(1 << 20);
         let _ = s.set_tos(0xB8);
@@ -101,6 +117,7 @@ impl Udp {
             backlog: AtomicI64::new(0),
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
             audio_seq: AtomicU64::new(0),
+            small: AtomicBool::new(false),
             stats: Stats::default(),
             telemetry: Mutex::new(VecDeque::new()),
         }))
@@ -124,7 +141,16 @@ impl Udp {
             let mut p = self.peer.write().unwrap();
             *p = Peer { token, allowed: Some(ip), addr: None, telemetry, last_mouse_seq: 0, handlers: Some(Arc::new(h)) };
         }
+        self.small.store(false, Relaxed);
         self.reset_queues();
+    }
+
+    /// T_SMALL_PACKETS of session `token`: for the frames from here on (one already sent keeps
+    /// its fragments, so it can still be repaired).
+    pub fn set_small_packets(&self, token: u32, on: bool) {
+        if self.peer.read().unwrap().token == token {
+            self.small.store(on, Relaxed);
+        }
     }
 
     pub fn end_session(&self, token: u32) {
@@ -334,6 +360,8 @@ struct Entry {
     frame_id: u32,
     token: u32,
     count: usize,
+    /// Bytes per fragment: MAX_PAYLOAD or SMALL_PAYLOAD.
+    unit: usize,
     sent: Cell<usize>,
     /// When each fragment was last retransmitted (now_us, 0 = never).
     rtx_at: Vec<Cell<u64>>,
@@ -440,13 +468,13 @@ impl Sender {
     }
 
     fn send_fragment(&mut self, e: &Entry, idx: usize, to: SocketAddr) -> usize {
-        let start = idx * MAX_PAYLOAD;
-        let end = (start + MAX_PAYLOAD).min(e.data.len());
+        let start = idx * e.unit;
+        let end = (start + e.unit).min(e.data.len());
         let n = end.saturating_sub(start);
         let s = &mut self.scratch;
         s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
         s[2] = U_VIDEO;
-        s[3] = e.key as u8;
+        s[3] = if e.key { VIDEO_F_KEY } else { 0 } | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
         s[4..8].copy_from_slice(&e.token.to_le_bytes());
         s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
         s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
@@ -533,7 +561,8 @@ impl Sender {
             self.udp.backlog.fetch_sub(total, Relaxed);
             return;
         };
-        let count = job.data.len().div_ceil(MAX_PAYLOAD).max(1);
+        let unit = if self.udp.small.load(Relaxed) { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let count = job.data.len().div_ceil(unit).max(1);
         if count > u16::MAX as usize {
             self.udp.backlog.fetch_sub(total, Relaxed);
             return;
@@ -546,6 +575,7 @@ impl Sender {
             frame_id: job.frame_id,
             token: job.token,
             count,
+            unit,
             sent: Cell::new(0),
             rtx_at: vec![Cell::new(0); count],
         });

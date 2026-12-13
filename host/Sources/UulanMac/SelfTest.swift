@@ -585,6 +585,7 @@ private final class SelfTest {
             }
             let cleared = (isoPb.pasteboardItems ?? []).isEmpty
             check(cleared, "会话结束自动撤回剪贴板承诺")
+            checkWeType()
         } else {
             check(false, "H→C 文件通告到达控制端", "3 s 内未收到 ClipboardFiles")
         }
@@ -606,6 +607,48 @@ private final class SelfTest {
 
     /// Medians over the host's 500 ms telemetry intervals while A was streaming: what the viewer
     /// reported (capture -> received, capture -> handed to the decoder) and the host's own times.
+    /// 微信输入法 turns the picture just synced into a file in its cache: not sent back, and a picture
+    /// again here; another picture from it is synced as one.
+    private func checkWeType() {
+        func png(_ level: UInt8, _ type: NSBitmapImageRep.FileType = .png) -> Data {
+            let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 60, pixelsHigh: 40, bitsPerSample: 8,
+                                     samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 240, bitsPerPixel: 32)!
+            for i in 0..<9600 { r.bitmapData![i] = i % 4 == 3 ? 255 : i % 4 == 0 ? level : UInt8(i / 240) }
+            return r.representation(using: type, properties: [:])!
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("uulan-selftest-\(UUID().uuidString)")
+        let cache = root.appendingPathComponent("WeType/dsclp")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        var files = 0, pictures: [Data] = []
+        let sync = ClipboardSync(pasteboard: pb, send: { _ in }, sendFiles: { _ in files += 1 }, sendImage: { pictures.append($0) })
+        var back: Data?, stillFile = false
+        DispatchQueue.main.sync {
+            try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+            func put(_ d: Data, _ name: String) {
+                let u = cache.appendingPathComponent(name)
+                try? d.write(to: u)
+                pb.clearContents()
+                pb.writeObjects([u as NSURL])
+                sync.checkNow()
+            }
+            sync.start()
+            pb.clearContents()
+            pb.setData(png(90), forType: .png)
+            sync.checkNow()
+            put(png(90, .tiff), "1.tiff")  // the same, encoded anew
+            back = pb.data(forType: .png)
+            stillFile = pb.types?.contains(.fileURL) ?? false
+            put(png(200), "2.png")
+            sync.stop()
+        }
+        check(files == 0 && pictures == [png(90), png(200)] && back == png(90) && !stillFile,
+              "微信输入法把图片换成文件后放回图片",
+              "文件通告 \(files) 图片通告 \(pictures.count) 放回=\(back == png(90)) 仍是文件=\(stillFile)")
+    }
+
     private func latency(_ path: String) {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
             check(false, "延迟", "没有遥测记录 \(path)")

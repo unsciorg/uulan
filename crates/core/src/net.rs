@@ -135,6 +135,8 @@ pub enum Event {
     HostError { retry: bool, text: String },
     /// The host's chroma subsampling changed mid-session (T_CHROMA): false = 4:2:0, true = 4:4:4.
     Chroma(bool),
+    /// Something the user should know; the session goes on.
+    Notice(String),
     Disconnected(String),
 }
 
@@ -240,6 +242,19 @@ impl Drop for Closer {
 const MAX_TELEM_SAMPLES: usize = 512;
 const KEYFRAME_COOLDOWN_US: u64 = 200_000;
 const NACK_TRIES: u8 = u8::MAX;
+
+/// Full-size video packets missing this long, while this many heartbeats arrived: the network
+/// drops them for their size, so ask for small ones.
+const BIG_LOST_US: u64 = 800_000;
+const BIG_LOST_HEARTBEATS: u32 = 15;
+/// A host asked for small packets that still sent none after this long doesn't know how.
+const SMALL_ANSWER_US: u64 = 3_000_000;
+
+/// Hosts that needed small packets since this process started: asked for right away next time.
+static SMALL_PACKET_HOSTS: Mutex<Vec<std::net::IpAddr>> = Mutex::new(Vec::new());
+
+const SMALL_PACKETS_UNSUPPORTED: &str = "收得到对方的小数据包，但画面的大数据包全被网络丢掉了（常见于 VPN、隧道这类 MTU 偏小的线路）。\
+     需要改用小包传画面，对方的 uulan 版本较旧还不支持，请把对方更新到最新版";
 
 #[derive(Default)]
 struct TelemetrySamples {
@@ -599,6 +614,11 @@ impl InputSender {
         }
     }
 
+    /// T_SMALL_PACKETS.
+    fn small_packets(&self) {
+        self.tcp_send(T_SMALL_PACKETS, &[1]);
+    }
+
     pub fn mouse_move(&self, x: u16, y: u16) {
         let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
         let mut w = Writer::with_capacity(16);
@@ -794,12 +814,18 @@ impl InputSender {
     }
 
     /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
-    /// viewer's picture) or go dark; the stream doesn't.
-    pub fn privacy(&self, mode: u8) {
+    /// viewer's picture) or go dark; the stream doesn't. `screen`: for PRIVACY_MODE_DISPLAYS_OFF,
+    /// the virtual monitor a Windows host shows meanwhile (超级屏); None: this viewer's screen.
+    pub fn privacy(&self, mode: u8, screen: Option<crate::session::Screen>) {
         if mode != PRIVACY_MODE_OFF {
             self.sync_privacy_image();
         }
-        self.tcp_send(T_PRIVACY, &[mode]);
+        let mut w = Writer::with_capacity(8);
+        w.u8(mode);
+        if let Some((width, height, scale)) = screen.filter(|_| mode == PRIVACY_MODE_DISPLAYS_OFF) {
+            w.u16(width).u16(height).u16(scale);
+        }
+        self.tcp_send(T_PRIVACY, &w.0);
     }
 
     /// Ask the host to send the files on its clipboard (over the file connection).
@@ -1091,6 +1117,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
     let control_tcp_for_video = tcp.try_clone()?;
 
+    let notices = ev_tx.clone();
     {
         let mut tcp = tcp;
         let stop = stop.clone();
@@ -1145,42 +1172,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
-    let (frame_tx, frame_rx) = channel();
-    let frame_sink = FrameSinkSlot::default();
-    let frame_out = Arc::new(Mutex::new(FrameOutput {
-        tx: frame_tx,
-        sink_slot: frame_sink.clone(),
-        sink: None,
-    }));
-    let clock = Arc::new(ClockSync::default());
-    let last_delivered = Arc::new(AtomicU32::new(0));
-
-    if let Some(video_sock) = initial_video_tcp {
-        let tcp_rx = TcpVideoRx {
-            sock: video_sock,
-            frame_out: frame_out.clone(),
-            stats: stats.clone(),
-            clock: clock.clone(),
-            last_delivered: last_delivered.clone(),
-            stop: stop.clone(),
-            control_tcp: control_tcp_for_video.try_clone()?,
-            ev_tx: ev_tx.clone(),
-            activate_on_keyframe: false,
-        };
-        std::thread::Builder::new().name("tcp-video-rx".into()).spawn(move || tcp_rx.run())?;
-    }
-
-    let auto_ctx = (p.video_transport == VideoTransport::Auto).then(|| AutoSwitchCtx {
-        control_addr: addr,
-        token: info.token,
-        frame_out: frame_out.clone(),
-        clock: clock.clone(),
-        last_delivered: last_delivered.clone(),
-        closer_video_tcp,
-        control_tcp: control_tcp_for_video,
-        ev_tx,
-    });
-    let rx = UdpRx::new_shared(
+    let mut rx = UdpRx::new_shared(
         udp,
         host_udp,
         info.token,
@@ -1192,7 +1184,13 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         clock,
         last_delivered,
         auto_ctx,
+        notices,
     );
+    if !stats.video_tcp_active.load(Relaxed)
+        && (std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()))
+    {
+        rx.ask_small_packets(now_us());
+    }
     std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
 
     Ok(Client { info, input, stats, audio, frames: frame_rx, frame_sink, events: ev_rx, closer })
@@ -1500,7 +1498,9 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
         }
         T_CLIPBOARD => match r.u8()? {
             CLIP_TEXT => Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned())),
-            CLIP_FILES => crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles),
+            f @ (CLIP_FILES | CLIP_IMAGE) => {
+                crate::files::ClipFiles::decode_msg(&[&[f][..], r.rest()].concat()).map(Event::ClipboardFiles)
+            }
             _ => None,
         },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
@@ -1522,6 +1522,8 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
 /// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
 struct Asm {
     count: u16,
+    /// Bytes per fragment (all but the last).
+    unit: usize,
     got: u16,
     have: Vec<bool>,
     counted_missing: Vec<bool>,
@@ -1550,6 +1552,7 @@ impl Asm {
     fn placeholder(now: u64, alive: u64) -> Self {
         Asm {
             count: 0,
+            unit: MAX_PAYLOAD,
             got: 0,
             have: Vec::new(),
             counted_missing: Vec::new(),
@@ -1569,13 +1572,14 @@ impl Asm {
             nack_tries: Vec::new(),
         }
     }
-    fn init(&mut self, count: u16, stats: &Stats) {
+    fn init(&mut self, count: u16, unit: usize, stats: &Stats) {
         self.count = count;
+        self.unit = unit;
         self.have = vec![false; count as usize];
         self.counted_missing = vec![self.whole_frame_missed; count as usize];
         self.nacked_at = vec![0; count as usize];
         self.nack_tries = vec![0; count as usize];
-        self.data = vec![0; count as usize * MAX_PAYLOAD];
+        self.data = vec![0; count as usize * unit];
         stats.add_pkts_expected(count as u32, self.big());
         if self.whole_frame_missed {
             stats.add_pkts_missing_orig(count as u32, self.big());
@@ -1649,8 +1653,19 @@ struct UdpRx {
     stop: Arc<AtomicBool>,
     auto_ctx: Option<AutoSwitchCtx>,
     auto_detector: AutoTcpDetector,
+    notices: Sender<Event>,
+    /// A full-size fragment is missing since then and none has arrived after it (0 = none is), and
+    /// the heartbeats received meanwhile.
+    big_lost_us: u64,
+    big_lost_heartbeats: u32,
+    /// When the host was asked for small packets (0 = it wasn't), and whether it sent some.
+    small_asked_us: u64,
+    small_seen: bool,
+    small_told: bool,
     /// Debug: drop this fraction of incoming video packets (UULAN_DROP=percent).
     drop_rate: f64,
+    /// Debug: drop video packets that don't fit this MTU (UULAN_MTU=bytes).
+    mtu: usize,
     rng: u64,
 }
 
@@ -1666,6 +1681,7 @@ impl UdpRx {
         input: Arc<InputSender>,
         audio: Arc<AudioQueue>,
         stop: Arc<AtomicBool>,
+        notices: Sender<Event>,
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let sink_slot = FrameSinkSlot::default();
@@ -1686,6 +1702,7 @@ impl UdpRx {
             Arc::new(ClockSync::default()),
             Arc::new(AtomicU32::new(0)),
             None,
+            notices,
         );
         (rx, frames)
     }
@@ -1703,6 +1720,7 @@ impl UdpRx {
         clock: Arc<ClockSync>,
         last_delivered: Arc<AtomicU32>,
         auto_ctx: Option<AutoSwitchCtx>,
+        notices: Sender<Event>,
     ) -> Self {
         #[cfg(test)]
         let sink_slot = frame_out.lock().unwrap().sink_slot.clone();
@@ -1742,6 +1760,13 @@ impl UdpRx {
             stop,
             auto_ctx,
             auto_detector: AutoTcpDetector::default(),
+            notices,
+            big_lost_us: 0,
+            big_lost_heartbeats: 0,
+            small_asked_us: 0,
+            small_seen: false,
+            small_told: false,
+            mtu: std::env::var("UULAN_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
         }
@@ -1769,6 +1794,37 @@ impl UdpRx {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng % 1_000_000) as f64 / 1_000_000.0 < self.drop_rate
+    }
+
+    fn ask_small_packets(&mut self, now: u64) {
+        self.small_asked_us = now.max(1);
+        self.input.small_packets();
+    }
+
+    /// Full-size fragments are known to be missing (NACKed, or frames nothing came of).
+    fn note_big_lost(&mut self, now: u64) {
+        if self.big_lost_us == 0 {
+            self.big_lost_us = now.max(1);
+            self.big_lost_heartbeats = 0;
+        }
+    }
+
+    /// A path with a small MTU (VPN, tunnel) can drop every full-size packet without a word: the
+    /// connection is up and small packets arrive, but the picture stays black. Ask for small ones.
+    fn check_packet_size(&mut self, now: u64) {
+        if self.stats.video_tcp_active.load(Relaxed) || self.big_lost_us == 0 || self.small_seen {
+            return;
+        }
+        if self.small_asked_us == 0 {
+            if now.saturating_sub(self.big_lost_us) >= BIG_LOST_US && self.big_lost_heartbeats >= BIG_LOST_HEARTBEATS {
+                crumb("full-size video packets never arrive, small ones do: asking for small packets");
+                self.ask_small_packets(now);
+            }
+        } else if !self.small_told && now.saturating_sub(self.small_asked_us.max(self.big_lost_us)) >= SMALL_ANSWER_US {
+            self.small_told = true;
+            crumb("the host doesn't know small packets");
+            let _ = self.notices.send(Event::Notice(SMALL_PACKETS_UNSUPPORTED.into()));
+        }
     }
 
     fn send_hello(&mut self, now: u64) {
@@ -1925,12 +1981,12 @@ impl UdpRx {
         self.last_rx_us = rx_now;
         match ty {
             U_VIDEO => {
-                if self.stats.video_tcp_active.load(Relaxed) || self.simulated_loss() {
+                if self.stats.video_tcp_active.load(Relaxed) || self.simulated_loss() || p.len() + 28 > self.mtu {
                     return;
                 }
                 let (Some(fid), Some(idx), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
                 let payload = r.rest();
-                self.on_video(fid, idx, count, flags & 1 != 0, cap, payload);
+                self.on_video(fid, idx, count, flags, cap, payload);
             }
             U_PONG => {
                 let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
@@ -1965,6 +2021,7 @@ impl UdpRx {
                 if self.stats.video_tcp_active.load(Relaxed) {
                     return;
                 }
+                self.big_lost_heartbeats = self.big_lost_heartbeats.saturating_add(1);
                 if let Some(last) = r.u32() {
                     if last > 0 && self.first_activity_us == 0 {
                         self.first_activity_us = now_us();
@@ -1981,9 +2038,23 @@ impl UdpRx {
         }
     }
 
-    fn on_video(&mut self, fid: u32, idx: u16, count: u16, key: bool, cap: u64, payload: &[u8]) {
-        if count == 0 || idx >= count || payload.len() > MAX_PAYLOAD {
+    fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
+        let key = flags & VIDEO_F_KEY != 0;
+        let small = flags & VIDEO_F_SMALL != 0;
+        let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        if count == 0 || idx >= count || payload.len() > unit {
             return;
+        }
+        if small {
+            if !self.small_seen {
+                self.small_seen = true;
+                let mut hosts = SMALL_PACKET_HOSTS.lock().unwrap();
+                if !hosts.contains(&self.host.ip()) {
+                    hosts.push(self.host.ip());
+                }
+            }
+        } else if payload.len() == MAX_PAYLOAD {
+            self.big_lost_us = 0;
         }
         if let Some(n) = self.next {
             if fid < n {
@@ -2002,14 +2073,14 @@ impl UdpRx {
         let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
         let mut repair = None;
         if a.count == 0 {
-            a.init(count, &self.stats);
+            a.init(count, unit, &self.stats);
             // First fragment of a frame we NACKed whole: a repair-delay sample.
             if a.last_nack != 0 {
                 repair = Some(alive.saturating_sub(a.last_nack));
             }
         }
         let i = idx as usize;
-        if a.count != count || a.have[i] {
+        if a.count != count || a.unit != unit || a.have[i] {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -2021,7 +2092,7 @@ impl UdpRx {
         a.last_rx_alive = alive;
         a.key = key;
         a.cap = cap;
-        let off = i * MAX_PAYLOAD;
+        let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
         if idx == count - 1 {
             a.last_len = payload.len();
@@ -2087,7 +2158,7 @@ impl UdpRx {
     }
 
     fn deliver(&mut self, id: u32, a: Asm, now: u64) {
-        let len = (a.count as usize - 1) * MAX_PAYLOAD + a.last_len;
+        let len = (a.count as usize - 1) * a.unit + a.last_len;
         let mut data = a.data;
         data.truncate(len);
         let first_pkt_us = a.first_seen;
@@ -2225,6 +2296,7 @@ impl UdpRx {
                 };
                 if stall {
                     self.input.request_keyframe_throttled();
+                    self.note_big_lost(now);
                 }
             }
         }
@@ -2241,6 +2313,7 @@ impl UdpRx {
         let tail_stall = (2 * rtt).max(3000);
         let max_seen = self.max_seen;
         let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        let mut big_lost = false;
         for (id, a) in self.frames.iter_mut() {
             if a.complete() {
                 continue;
@@ -2293,11 +2366,16 @@ impl UdpRx {
             }
             self.stats.add_pkts_missing_orig(newly, a.big());
             if !missing.is_empty() {
+                big_lost |= missing[0] + 1 < a.count;
                 a.last_nack = alive;
                 a.nacks = a.nacks.saturating_add(1);
                 nacks.push((*id, missing));
             }
         }
+        if !nacks.is_empty() && big_lost {
+            self.note_big_lost(now);
+        }
+        self.check_packet_size(now);
         for (id, missing) in nacks {
             let mut w = Writer::with_capacity(16 + missing.len() * 2);
             w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
@@ -2360,13 +2438,21 @@ mod tests {
 
     /// A receiver whose host is a socket of the test's: its NACKs arrive there.
     fn receiver() -> (UdpRx, UdpSocket, Receiver<Frame>) {
+        let (rx, host, frames, _, _) = receiver_with_control();
+        (rx, host, frames)
+    }
+
+    /// Also what it sends over TCP, and its events.
+    #[allow(clippy::type_complexity)]
+    fn receiver_with_control() -> (UdpRx, UdpSocket, Receiver<Frame>, Receiver<Vec<u8>>, Receiver<Event>) {
         let host = UdpSocket::bind("127.0.0.1:0").unwrap();
         // Loopback packets arrive through the kernel's input thread, not during `send_to`.
         host.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         let stats = Arc::new(Stats::default());
         stats.video_ready.store(true, Relaxed);
+        let ((tcp, control), (ev_tx, events)) = (channel(), channel());
         let input = Arc::new(InputSender {
-            tcp: Mutex::new(channel().0),
+            tcp: Mutex::new(tcp),
             udp: UdpSocket::bind("127.0.0.1:0").unwrap(),
             host_udp: host.local_addr().unwrap(),
             token: TOKEN,
@@ -2378,8 +2464,8 @@ mod tests {
             sent_privacy_image: Mutex::new(None),
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
-        (rx, host, frames)
+        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default(), ev_tx);
+        (rx, host, frames, control, events)
     }
 
     fn video(fid: u32, idx: u16, count: u16, key: bool) -> Vec<u8> {
@@ -2387,6 +2473,90 @@ mod tests {
         w.udp_header(U_VIDEO, key as u8, TOKEN).u32(fid).u16(idx).u16(count).u64(0);
         w.0.extend_from_slice(&[0x55; 100]);
         w.0
+    }
+
+    /// Fragment `idx` of `data` cut into `unit`-byte fragments.
+    fn fragment(fid: u32, idx: usize, data: &[u8], unit: usize) -> Vec<u8> {
+        let mut w = Writer::with_capacity(24 + unit);
+        let flags = VIDEO_F_KEY | if unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        w.udp_header(U_VIDEO, flags, TOKEN).u32(fid).u16(idx as u16).u16(data.len().div_ceil(unit) as u16).u64(0);
+        w.0.extend_from_slice(&data[idx * unit..((idx + 1) * unit).min(data.len())]);
+        w.0
+    }
+
+    /// The path drops what doesn't fit a 1280-byte MTU, for `ms`: keyframes of `data` come, only
+    /// their last fragment gets through, and a heartbeat follows each. One every 16 ms by a clock
+    /// of its own, from `start` at frame 0: a busy computer's sleeps took too long to count on.
+    fn black_hole(rx: &mut UdpRx, data: &[u8], start: u64, first: u32, ms: u64) -> u32 {
+        rx.mtu = 1280;
+        let end = first + (ms / 16) as u32;
+        for fid in first..end {
+            for i in 0..data.len().div_ceil(MAX_PAYLOAD) {
+                recv(rx, &fragment(fid, i, data, MAX_PAYLOAD));
+            }
+            recv(rx, &heartbeat(fid));
+            rx.tick(start + fid as u64 * 16_000);
+        }
+        end
+    }
+
+    fn asked_for_small(control: &Receiver<Vec<u8>>) -> bool {
+        control.try_iter().any(|m| m[4..] == [T_SMALL_PACKETS, 1])
+    }
+
+    #[test]
+    fn small_mtu_path_gets_small_packets() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let (mut rx, _host, frames, control, events) = receiver_with_control();
+        let start = now_us();
+        let fid = black_hole(&mut rx, &data, start, 1, 600);
+        assert!(!asked_for_small(&control), "too early");
+        let fid = black_hole(&mut rx, &data, start, fid, 400);
+        assert!(asked_for_small(&control));
+        assert!(frames.try_recv().is_err());
+        // The host does as asked: the whole picture arrives, byte for byte (last fragment first).
+        for i in (0..data.len().div_ceil(SMALL_PAYLOAD)).rev() {
+            recv(&mut rx, &fragment(fid, i, &data, SMALL_PAYLOAD));
+        }
+        assert_eq!(frames.try_recv().expect("a frame").data, data);
+        rx.small_asked_us = 1; // long ago
+        rx.tick(now_us());
+        assert!(events.try_recv().is_err(), "nothing to tell");
+    }
+
+    #[test]
+    fn old_host_without_small_packets_is_reported_once() {
+        let data = vec![9u8; 5000];
+        let (mut rx, _host, _frames, control, events) = receiver_with_control();
+        black_hole(&mut rx, &data, now_us(), 1, 1000);
+        assert!(asked_for_small(&control));
+        rx.small_asked_us = 1; // three seconds ago and more
+        rx.big_lost_us = 1;
+        std::thread::sleep(Duration::from_millis(5));
+        let late = now_us() + SMALL_ANSWER_US;
+        rx.check_packet_size(late);
+        rx.check_packet_size(late);
+        assert!(matches!(events.try_recv(), Ok(Event::Notice(t)) if t.contains("更新")));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn ordinary_loss_keeps_full_size_packets() {
+        let data = vec![3u8; 5000];
+        let (mut rx, _host, _frames, control, _events) = receiver_with_control();
+        // Every frame loses its second fragment for good, the others arrive.
+        let until = now_us() + 1_100_000;
+        let mut fid = 1;
+        while now_us() < until {
+            for i in [0, 2, 3] {
+                recv(&mut rx, &fragment(fid, i, &data, MAX_PAYLOAD));
+            }
+            recv(&mut rx, &heartbeat(fid));
+            rx.tick(now_us());
+            fid += 1;
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(!asked_for_small(&control));
     }
 
     fn heartbeat(fid: u32) -> Vec<u8> {
@@ -2530,12 +2700,23 @@ mod tests {
             tops: vec![("报告.pdf".into(), false), ("目录".into(), true)],
             files: Some(3),
             total: Some(5u64 << 30),
+            image: false,
         };
         let encoded = clip.encode();
         match parse_event(T_CLIPBOARD, &encoded) {
             Some(Event::ClipboardFiles(c)) => assert_eq!(c, clip),
             other => panic!("unexpected event: {}", other.is_some()),
         }
+        let shelf = crate::files::Shelf::default();
+        let png = b"\x89PNG\r\n\x1a\nnot really";
+        let image = shelf.offer_image(png).expect("offered");
+        assert!(image.image && image.total == Some(png.len() as u64));
+        assert_eq!(image.encode()[0], CLIP_IMAGE);
+        match parse_event(T_CLIPBOARD, &image.encode()) {
+            Some(Event::ClipboardFiles(c)) => assert_eq!(c, image),
+            other => panic!("unexpected event: {}", other.is_some()),
+        }
+        shelf.clear();
         let empty = crate::files::ClipFiles::empty();
         match parse_event(T_CLIPBOARD, &empty.encode()) {
             Some(Event::ClipboardFiles(c)) => assert!(c.tops.is_empty() && c.id == 0),

@@ -608,6 +608,8 @@ pub const WM_APP_CLIP_NOTICE: u32 = WM_APP + 10;
 pub const WM_APP_NO_444: u32 = WM_APP + 11;
 /// Stream dimensions changed mid-session via T_STREAM_SIZE: sync Ui.video and cursor scale.
 pub const WM_APP_STREAM_SIZE: u32 = WM_APP + 12;
+/// A picture copied on the host was fetched: onto this PC's clipboard.
+pub const WM_APP_CLIP_IMAGE: u32 = WM_APP + 13;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {

@@ -30,6 +30,11 @@ pub fn downloads(token: Option<HANDLE>) -> PathBuf {
     }
 }
 
+/// Where files this user receives go: the folder chosen in the settings, else Downloads.
+pub fn save_dir() -> PathBuf {
+    uulan_core::files::chosen_dir(&uulan_core::config::Config::load()).unwrap_or_else(|| downloads(None))
+}
+
 /// This user's Desktop (where 导出日志 puts the zip; it may be redirected, e.g. to OneDrive).
 pub fn desktop() -> PathBuf {
     use windows::Win32::UI::Shell::FOLDERID_Desktop;
@@ -140,6 +145,43 @@ pub enum ClipRead {
     Busy,
     /// The program that copied them didn't hand the list over.
     Unreadable(windows::core::Error),
+}
+
+impl ClipRead {
+    /// A reading of the clipboard as bytes for another process: "files" and the paths, or why
+    /// not, each ended by a zero.
+    pub fn print(r: &Result<Vec<PathBuf>, ClipRead>) -> Vec<u8> {
+        let mut out = match r {
+            Ok(_) => "files".to_string(),
+            Err(ClipRead::NoFiles) => "none".into(),
+            Err(ClipRead::NotOnDisk) => "virtual".into(),
+            Err(ClipRead::Busy) => "busy".into(),
+            Err(ClipRead::Unreadable(e)) => format!("error {}", e.code().0),
+        };
+        out.push('\0');
+        for p in r.iter().flatten() {
+            out.push_str(&p.to_string_lossy());
+            out.push('\0');
+        }
+        out.into_bytes()
+    }
+
+    pub fn parse(out: &[u8]) -> Result<Vec<PathBuf>, ClipRead> {
+        let bad = || ClipRead::Unreadable(windows::Win32::Foundation::E_UNEXPECTED.into());
+        // Cut short (the process was ended): no list rather than half of one.
+        let text = std::str::from_utf8(out).ok().and_then(|s| s.strip_suffix('\0')).ok_or_else(bad)?;
+        let mut parts = text.split('\0');
+        match parts.next().unwrap_or_default() {
+            "files" => Ok(parts.map(PathBuf::from).collect()),
+            "none" => Err(ClipRead::NoFiles),
+            "virtual" => Err(ClipRead::NotOnDisk),
+            "busy" => Err(ClipRead::Busy),
+            e => Err(match e.strip_prefix("error ").and_then(|c| c.parse().ok()) {
+                Some(code) => ClipRead::Unreadable(windows::core::HRESULT(code).into()),
+                None => bad(),
+            }),
+        }
+    }
 }
 
 /// Files and folders copied in Explorer; waits up to `patience` while another program has the

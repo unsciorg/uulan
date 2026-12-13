@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SystemConfiguration
 import UulanAppleCore
 import VideoToolbox
@@ -188,6 +189,48 @@ public func ls_request_permissions() { onMain { HostPermissions.request() } }
 @_cdecl("ls_open_permission_settings")
 public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermissions.openSettings(kind) } }
 
+// MARK: 开机启动
+
+/// The login agent in Contents/Library/LaunchAgents (tools/package-mac.sh): `uulan --background`.
+private var loginAgent: SMAppService { SMAppService.agent(plistName: "io.github.jizizr.uulan.login.plist") }
+
+/// 开机启动: 1 on, 0 off, 2 turned off in System Settings (needs the user there), -1 not offered
+/// (not an app bundle with the agent).
+@_cdecl("ls_autostart")
+public func ls_autostart() -> Int32 {
+    switch loginAgent.status {
+    case .enabled: return 1
+    case .notRegistered: return 0
+    case .requiresApproval: return 2
+    case .notFound: return -1
+    @unknown default: return -1
+    }
+}
+
+/// Turns 开机启动 on or off. NULL when done, else what to tell the user (free with ls_free).
+@_cdecl("ls_set_autostart")
+public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
+    let agent = loginAgent
+    let approve = "请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效"
+    do {
+        if on {
+            if agent.status != .enabled { try agent.register() }
+        } else if agent.status != .notRegistered {
+            try agent.unregister()
+        }
+    } catch {
+        if !(on && agent.status == .requiresApproval) {
+            log("autostart: \(on ? "register" : "unregister") failed: \(error)")
+            return cString("开机启动没有改成：\(error.localizedDescription)")
+        }
+    }
+    if on && agent.status == .requiresApproval {
+        SMAppService.openSystemSettingsLoginItems()
+        return cString(approve)
+    }
+    return nil
+}
+
 // MARK: host
 
 private var macHost: MacHost?
@@ -195,7 +238,8 @@ private var macHost: MacHost?
 /// Starts the host (main thread). Returns NULL on success, else the error (free with ls_free).
 /// Events: {"event":"host_status","peer":"…"|null}; for file transfer (handled in Rust):
 /// {"event":"file_conn","fd":N,"token":T} (the callback owns fd and answers FILE_HELLO),
-/// {"event":"file_pull","token":T,"paths":[…]}, {"event":"session_end","token":T}.
+/// {"event":"file_pull","token":T,"paths":[…],"viewers":true when they are the viewer's own files},
+/// {"event":"session_end","token":T}.
 /// Calling it again only replaces the password and callback and turns it on.
 @_cdecl("ls_host_start")
 public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb: LSEventCallback,
@@ -227,7 +271,7 @@ public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb
         emit(cb, ctx, ["event": "file_conn", "fd": Int(fd), "token": Int(token)])
     }
     host.server.onFilePull = { token, paths in
-        emit(cb, ctx, ["event": "file_pull", "token": Int(token), "paths": paths])
+        emit(cb, ctx, ["event": "file_pull", "token": Int(token), "paths": paths ?? [], "viewers": paths == nil])
     }
     host.server.onSessionEnd = { token in
         emit(cb, ctx, ["event": "session_end", "token": Int(token)])
@@ -580,6 +624,9 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "privacy_on": v.session.privacy(P.privacyModeCover)
         case "privacy_off": v.session.privacy(P.privacyModeOff)
         case "privacy_dark": v.session.privacy(P.privacyModeDisplaysOff)
+        case _ where c.hasPrefix("super_screen "): // "super_screen 3440 1440 100"
+            let n = c.split(separator: " ").dropFirst().compactMap { UInt16($0) }
+            if n.count == 3 { v.session.superScreen(n[0], n[1], scale: n[2]) }
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()

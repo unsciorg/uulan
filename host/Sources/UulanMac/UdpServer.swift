@@ -18,6 +18,8 @@ final class UdpServer {
     private var lastMouseSeq: UInt32 = 0
     /// When the current session's client last sent anything (pings come every 50-200 ms).
     private var lastClientUs: UInt64 = 0
+    /// The session's viewer asked for small video packets (P.smallPackets).
+    private var smallPackets = false
 
     var onMouseMove: ((UInt16, UInt16) -> Void)?
     var onMouseRelative: ((Int16, Int16) -> Void)?
@@ -51,15 +53,18 @@ final class UdpServer {
         let frameId: UInt32
         let token: UInt32
         let count: Int
+        /// Bytes per fragment: P.maxPayload or P.smallPayload.
+        let unit: Int
         var sentCount: Int = 0
 
-        init(data: [UInt8], key: Bool, captureUs: UInt64, frameId: UInt32, token: UInt32, count: Int) {
+        init(data: [UInt8], key: Bool, captureUs: UInt64, frameId: UInt32, token: UInt32, count: Int, unit: Int) {
             self.data = data
             self.key = key
             self.captureUs = captureUs
             self.frameId = frameId
             self.token = token
             self.count = count
+            self.unit = unit
         }
     }
 
@@ -158,6 +163,7 @@ final class UdpServer {
         clientAddr = nil
         lastMouseSeq = 0
         lastClientUs = Clock.nowUs()
+        smallPackets = false
         lock.unlock()
 
         sendLock.lock()
@@ -171,6 +177,14 @@ final class UdpServer {
         if sig { wakePending = true }
         sendLock.unlock()
         if sig { sendWake.signal() }
+    }
+
+    /// P.smallPackets of session `token`: for the frames from here on (one already sent keeps its
+    /// fragments, so it can still be repaired).
+    func setSmallPackets(token: UInt32, on: Bool) {
+        lock.lock()
+        if self.token == token { smallPackets = on }
+        lock.unlock()
     }
 
     /// How long the client of session `token` has been silent (nil: not the current session).
@@ -452,8 +466,8 @@ final class UdpServer {
     /// Writes the 24-byte video header + fragment slice into the reusable 1,400 B scratch buffer
     /// (zero per-packet heap allocations) and sends it. Returns UDP payload length.
     private func sendVideoFragment(_ entry: FrameHistoryEntry, idx: Int, to addr: sockaddr_in) -> Int {
-        let start = idx * P.maxPayload
-        let end = min(entry.data.count, start + P.maxPayload)
+        let start = idx * entry.unit
+        let end = min(entry.data.count, start + entry.unit)
         let payloadLen = max(0, end - start)
         let totalLen = P.videoHeader + payloadLen
 
@@ -461,7 +475,7 @@ final class UdpServer {
         pktScratch[0] = UInt8(truncatingIfNeeded: P.magic)
         pktScratch[1] = UInt8(truncatingIfNeeded: P.magic >> 8)
         pktScratch[2] = P.video
-        pktScratch[3] = entry.key ? 1 : 0
+        pktScratch[3] = (entry.key ? P.videoFlagKey : 0) | (entry.unit == P.smallPayload ? P.videoFlagSmall : 0)
         let tok = entry.token
         pktScratch[4] = UInt8(truncatingIfNeeded: tok)
         pktScratch[5] = UInt8(truncatingIfNeeded: tok >> 8)
@@ -559,12 +573,13 @@ final class UdpServer {
         lock.lock()
         let addr = clientAddr
         let curTok = token
+        let unit = smallPackets ? P.smallPayload : P.maxPayload
         lock.unlock()
         var unsent = job.data.count
         defer { backlogLock.lock(); backlogBytes = max(0, backlogBytes - unsent); backlogLock.unlock() }
         guard let addr = addr, curTok != 0, job.token == curTok else { return }
 
-        let count = max(1, (job.data.count + P.maxPayload - 1) / P.maxPayload)
+        let count = max(1, (job.data.count + unit - 1) / unit)
         guard count <= Int(UInt16.max) else { return }
 
         let txStartUs = Clock.nowUs()
@@ -576,7 +591,7 @@ final class UdpServer {
         // for already-sent fragments (< sentCount) are served immediately instead of dropped.
         let entry = FrameHistoryEntry(
             data: job.data, key: job.key, captureUs: job.captureUs,
-            frameId: job.frameId, token: job.token, count: count
+            frameId: job.frameId, token: job.token, count: count, unit: unit
         )
         history[job.frameId] = entry
         historyOrder.append(job.frameId)

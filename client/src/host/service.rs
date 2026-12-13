@@ -383,11 +383,17 @@ pub fn uninstall() -> Result<()> {
 
 /// The app's "安装服务" button: --install-service through a UAC prompt. True when it worked.
 pub fn install_elevated() -> bool {
+    run_elevated("--install-service") == Some(0)
+}
+
+/// This exe with `params` through a UAC prompt: its exit code, None when declined (or it could
+/// not start or did not finish within a minute).
+pub fn run_elevated(params: &str) -> Option<u32> {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let Ok(me) = std::env::current_exe() else { return false };
+    let me = std::env::current_exe().ok()?;
     let file = wide(&me.display().to_string());
-    let params = wide("--install-service");
+    let params = wide(params);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -399,13 +405,13 @@ pub fn install_elevated() -> bool {
     };
     unsafe {
         if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
-            return false; // declined at the UAC prompt
+            return None; // declined at the UAC prompt
         }
-        WaitForSingleObject(info.hProcess, 60_000);
+        let done = WaitForSingleObject(info.hProcess, 60_000) == WAIT_OBJECT_0;
         let mut code = 1u32;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
-        code == 0
+        done.then_some(code)
     }
 }
 
@@ -599,6 +605,24 @@ impl Drop for UserToken {
     }
 }
 
+impl UserToken {
+    /// This thread acts as that user (files, folders) until the result is dropped.
+    pub fn impersonate(&self) -> windows::core::Result<Impersonating> {
+        unsafe { windows::Win32::Security::ImpersonateLoggedOnUser(self.0) }?;
+        Ok(Impersonating)
+    }
+}
+
+pub struct Impersonating;
+
+impl Drop for Impersonating {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Security::RevertToSelf();
+        }
+    }
+}
+
 pub fn user_token() -> Option<UserToken> {
     let mut t = HANDLE::default();
     unsafe {
@@ -660,18 +684,118 @@ pub fn run_as_user(cmdline: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs this program with `args` as the console user, without a window, and returns what it
+/// prints; it is ended after `patience`.
+pub fn output_as_user(args: &[&str], patience: Duration) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::{
+        DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
+        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
+    /// Far more than any list of copied files.
+    const MAX: u64 = 64 << 20;
+    let t = user_token().ok_or_else(|| anyhow!("nobody signed in"))?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args.join(" ")));
+    let mut desk = wide("winsta0\\default");
+    unsafe {
+        let (mut rd, mut wr) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut rd, &mut wr, None, 0)?;
+        // Closes the reading end on every way out.
+        let rd = std::fs::File::from_raw_handle(rd.0);
+        let started = (|| -> Result<PROCESS_INFORMATION> {
+            SetHandleInformation(wr, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?;
+            // Only the pipe: the user's process must not get any other handle of this one.
+            let inherit = [wr];
+            let mut size = 0;
+            let _ = InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST::default(), 1, 0, &mut size);
+            let mut list = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let attrs = LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr() as *mut _);
+            InitializeProcThreadAttributeList(attrs, 1, 0, &mut size)?;
+            let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut pi = PROCESS_INFORMATION::default();
+            let r = UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherit.as_ptr() as *const _),
+                std::mem::size_of_val(&inherit),
+                None,
+                None,
+            )
+            .and_then(|()| CreateEnvironmentBlock(&mut env, t.0, false))
+            .and_then(|()| {
+                let si = STARTUPINFOEXW {
+                    StartupInfo: STARTUPINFOW {
+                        cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                        lpDesktop: PWSTR(desk.as_mut_ptr()),
+                        dwFlags: STARTF_USESTDHANDLES,
+                        hStdOutput: wr,
+                        ..Default::default()
+                    },
+                    lpAttributeList: attrs,
+                };
+                let r = CreateProcessAsUserW(
+                    t.0,
+                    PCWSTR::null(),
+                    PWSTR(cmd.as_mut_ptr()),
+                    None,
+                    None,
+                    true,
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    Some(env),
+                    PCWSTR::null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                );
+                let _ = DestroyEnvironmentBlock(env);
+                r
+            });
+            DeleteProcThreadAttributeList(attrs);
+            r?;
+            Ok(pi)
+        })();
+        // Ours must go, or the reading never ends.
+        let _ = CloseHandle(wr);
+        let pi = started?;
+        let _ = CloseHandle(pi.hThread);
+        // Read aside: a long list fills the pipe before the process can end.
+        let reader = std::thread::Builder::new().name("user-output".into()).spawn(move || {
+            let mut out = Vec::new();
+            rd.take(MAX).read_to_end(&mut out).map(|_| out)
+        });
+        let in_time = WaitForSingleObject(pi.hProcess, patience.as_millis() as u32) == WAIT_OBJECT_0;
+        if !in_time {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        let _ = CloseHandle(pi.hProcess);
+        let out = reader?.join().map_err(|_| anyhow!("reading its output"))?;
+        if !in_time {
+            bail!("no answer within {} ms", patience.as_millis());
+        }
+        Ok(out?)
+    }
+}
+
 // ---- the system host --------------------------------------------------------------
 
 fn cache_path() -> PathBuf {
     data_dir().join("host.json")
 }
 
+/// The console user's config.json.
+pub(crate) fn user_config() -> Option<Config> {
+    let b = std::fs::read(user_data_dir()?.join("config.json")).ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
 /// The console user's host settings; the cached ones at the sign-in screen.
 fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
-    let user = user_data_dir()
-        .and_then(|d| std::fs::read(d.join("config.json")).ok())
-        .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
-        .map(|c| c.host);
+    let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
             let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);

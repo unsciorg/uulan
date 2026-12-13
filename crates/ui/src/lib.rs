@@ -110,6 +110,16 @@ pub trait HostBackend: Send + Sync {
     }
     /// Opens the system settings page for `permissions()[index]` (or does what its action says).
     fn open_permission_settings(&self, _index: usize) {}
+    /// 开机启动: whether uulan starts in the tray / menu bar when the user signs in. None: not
+    /// offered here.
+    fn autostart(&self) -> Option<bool> {
+        None
+    }
+    /// Turns 开机启动 on or off, from a background thread: it may wait for the user to approve
+    /// (UAC, System Settings). Err: what to tell the user.
+    fn set_autostart(&self, _on: bool) -> Result<(), String> {
+        Err("这里不支持开机启动".into())
+    }
 }
 
 /// How the app starts.

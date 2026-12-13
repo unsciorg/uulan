@@ -43,7 +43,8 @@ final class ControlServer {
     /// A checked file connection: the handler owns `fd` from then on and answers FILE_HELLO.
     var onFileConnection: ((_ fd: Int32, _ token: UInt32) -> Void)?
     /// The viewer asked for the files copied on this Mac (`paths` may be empty).
-    var onFilePull: ((_ token: UInt32, _ paths: [String]) -> Void)?
+    /// `paths` nil: what is on the pasteboard are the files the viewer itself copied.
+    var onFilePull: ((_ token: UInt32, _ paths: [String]?) -> Void)?
     /// The viewer announced copied files (CLIP_FILES); optional hook for tests (when set,
     /// the host does not touch NSPasteboard.general).
     var onClipboardFiles: ((_ token: UInt32, _ clip: [String: Any]) -> Void)?
@@ -219,7 +220,7 @@ final class ControlServer {
         onSessionEnd?(s.token)
     }
 
-    fileprivate func filePull(_ s: Session, _ paths: [String]) {
+    fileprivate func filePull(_ s: Session, _ paths: [String]?) {
         onFilePull?(s.token, paths)
     }
 
@@ -316,6 +317,9 @@ final class Session {
     // stream shrinks to the client's window (`viewport`) and, on a congested link, by
     // `congestScales[congestLevel]` — always keeping the display's aspect ratio.
     private var nativeW = 0, nativeH = 0, baseW = 0, baseH = 0, curW = 0, curH = 0
+    private var displayWidthPts = 0
+    /// Stream pixels per display point at the stream's current size: how big the pointer is drawn.
+    private var cursorScale: Double { Double(curW) / Double(max(1, displayWidthPts)) }
     private var viewportW = 0, viewportH = 0
     private static let congestScales: [Double] = [1.0, 0.75, 0.5]
     private var congestLevel = 0
@@ -460,7 +464,7 @@ final class Session {
         }
 
         let want444 = (flags & P.flagChroma444) != 0
-        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double)
+        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32)
         do {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
@@ -505,7 +509,7 @@ final class Session {
         }
         // Start TCP-producing background monitors only after HelloAck is on the wire,
         // so CursorShape (0x07) / Clipboard / StreamTargets can never overtake HelloAck.
-        startSessionServices(cursorScale: result.cursorScale, flags: granted)
+        startSessionServices(flags: granted)
 
         log("session started for \(peerStr): \(chosen.name) \(result.width)x\(result.height)@\(result.activeFps)fps " +
             "(cap \(negotiatedFps)) \(result.activeKbps)kbps (cap \(negotiatedKbps)) " +
@@ -539,7 +543,7 @@ final class Session {
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
         hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
-    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double) {
+    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
@@ -574,6 +578,7 @@ final class Session {
         self.sessionWidth = w
         self.sessionHeight = h
         self.nativeW = pw; self.nativeH = ph
+        self.displayWidthPts = display.width
         self.baseW = w; self.baseH = h
         self.curW = w; self.curH = h
         self.sessionHevc = hevc
@@ -662,11 +667,10 @@ final class Session {
             throw HostError.capture("session stopped during startup")
         }
 
-        let cursorScale = Double(w) / Double(display.width)
-        return (w, h, activeFps, activeKbps, actual444, ctrl.revision, cursorScale)
+        return (w, h, activeFps, activeKbps, actual444, ctrl.revision)
     }
 
-    private func startSessionServices(cursorScale: Double, flags: UInt8) {
+    private func startSessionServices(flags: UInt8) {
         let cursorInVideo = flags & P.flagCursorInVideo != 0
         let cm: CursorMonitor? = cursorInVideo ? nil : CursorMonitor(scale: cursorScale) { [weak self] t, p in
             self?.send(t, p)
@@ -690,6 +694,12 @@ final class Session {
                 self.withdrawRemoteFiles(clearPasteboard: false)
                 self.setAnnouncedLocalFiles(true)
                 self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
+            },
+            sendImage: flags & P.flagFileClip == 0 ? nil : { [weak self] png in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                self.setAnnouncedLocalFiles(true)
+                self.clipQueue.async { [weak self] in self?.announceImage(png) }
             },
             onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
                 guard let self else { return }
@@ -1255,11 +1265,13 @@ final class Session {
         stateLock.lock()
         if stopped { stateLock.unlock(); enc.invalidate(); return }
         encoder = enc
+        let cm = cursor
         stateLock.unlock()
         // Tell the client before the first frame of the new size can arrive.
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
+        cm?.updateScale(cursorScale)
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
         // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
         if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
@@ -1334,6 +1346,11 @@ final class Session {
                 self.viewportW = Int(vw); self.viewportH = Int(vh)
                 self.updateStreamSize(reason: "window")
             }
+        case P.smallPackets:
+            let on = r.u8() == 1
+            log("viewer asked for \(on ? "small" : "full-size") video packets")
+            udp.setSmallPackets(token: token, on: on)
+            triggerKeyframe()
         case P.visibility:
             guard let v = r.u8() else { return }
             metricsQueue.async { [weak self] in self?.setHidden(v == 0) }
@@ -1353,6 +1370,12 @@ final class Session {
                 let bytes = r.bytes(r.remaining) ?? []
                 guard let clip = ViewerSession.decodeClip(bytes) else { return }
                 handleRemoteClipFiles(clip)
+            } else if fmt == P.clipImage {
+                guard fileClipBidir else { return }
+                let bytes = r.bytes(r.remaining) ?? []
+                guard let clip = ViewerSession.decodeClip(bytes),
+                      let id = (clip["id"] as? NSNumber)?.uint32Value, id != 0 else { return }
+                handleRemoteImage(id)
             }
         case P.privacy:
             setPrivacy(r.u8() ?? P.privacyModeOff)
@@ -1363,7 +1386,7 @@ final class Session {
                 guard let self else { return }
                 // Do not pull back virtual files offered by the viewer itself.
                 if self.remoteFilesChange >= 0 && NSPasteboard.general.changeCount == self.remoteFilesChange {
-                    self.server?.filePull(self, [])
+                    self.server?.filePull(self, nil)
                     return
                 }
                 let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self],
@@ -1388,6 +1411,59 @@ final class Session {
         let bytes = Array(UnsafeBufferPointer(start: p, count: len))
         uulan_free_bytes(p, len)
         send(P.clipboard, bytes)
+    }
+
+    /// A picture copied on this Mac (clipQueue): Rust keeps its PNG for the viewer to fetch.
+    fileprivate func announceImage(_ png: Data) {
+        guard isLive else { return }
+        uulan_host_clear_files()
+        var len = 0
+        let p = png.withUnsafeBytes { buf in
+            uulan_host_offer_image(buf.bindMemory(to: UInt8.self).baseAddress, buf.count, &len)
+        }
+        guard let p else {
+            log("host: the copied picture is too big to sync (\(png.count) bytes)")
+            announceFiles([])  // the viewer drops what it offered before
+            return
+        }
+        let bytes = Array(UnsafeBufferPointer(start: p, count: len))
+        uulan_free_bytes(p, len)
+        send(P.clipboard, bytes)
+    }
+
+    /// A picture copied on the viewer: fetched right away and put on this Mac's pasteboard, so it
+    /// pastes like one copied here.
+    private func handleRemoteImage(_ clipId: UInt32) {
+        withdrawRemoteFiles(clearPasteboard: false)
+        if takeAnnouncedLocalFiles() {
+            clipQueue.async { uulan_host_clear_files() }
+        }
+        let gen = bumpRemoteClipGen()
+        let sessionToken = token
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // The viewer announces it as soon as its file connection is up: it may not be
+            // registered here yet.
+            var r = ViewerSession.fetchHostClip(token: sessionToken, clip: clipId)
+            for _ in 0..<10 {
+                guard case .failure = r, let s = self, s.isLive, gen == s.currentRemoteClipGen() else { break }
+                Thread.sleep(forTimeInterval: 0.3)
+                r = ViewerSession.fetchHostClip(token: sessionToken, clip: clipId)
+            }
+            guard let self, self.isLive, gen == self.currentRemoteClipGen() else { return }
+            switch r {
+            case let .success(paths) where !paths.isEmpty:
+                self.stateLock.lock()
+                let cb = self.clipboard
+                self.stateLock.unlock()
+                if cb?.applyImage(pngPath: paths[0]) == true {
+                    log("host: put the picture copied on the viewer on the pasteboard (clip \(clipId))")
+                }
+            case let .failure(err):
+                log("host: picture copied on the viewer: fetch failed: \(err)")
+            default:
+                break
+            }
+        }
     }
 
     /// Files the viewer pasted (legacy fallback), staged here: onto the pasteboard (not announced back), then ⌘V.

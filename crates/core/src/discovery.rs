@@ -366,6 +366,12 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
 }
 
 /// Labels each host with the local link that reaches it and sorts wired first.
+/// `ip` is this computer: loopback or one of its addresses (connecting to it shows its own
+/// screen inside itself, endlessly).
+pub fn is_this_computer(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || local_nets().iter().any(|n| n.ip == u32::from(ip))
+}
+
 pub fn finish(found: &mut Vec<Found>) {
     let nets = local_nets();
     // This computer answers too when it is a host itself: not a device to connect to.

@@ -6,6 +6,7 @@
 use crate::config::{CodecPref, Quality, Resolution, Settings, VideoTransport, FPS_CHOICES};
 use crate::net::SessionInfo;
 use crate::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use crate::session::SUPER_SCREENS;
 use serde_json::{json, Value};
 
 /// Which viewer draws the UI: labels and shortcut texts differ a little.
@@ -51,6 +52,8 @@ pub enum Cmd {
     Privacy,
     /// 熄屏: the host's displays go dark (not remembered either).
     DisplayOff,
+    /// 超级屏: 熄屏 with a virtual monitor of a chosen size; index into session::SUPER_SCREENS.
+    SuperScreen(usize),
     /// Pick a picture on the viewer to show on the host's privacy screen.
     PickPrivacyImage,
     /// Clear the viewer's privacy-screen picture (back to black).
@@ -75,6 +78,7 @@ const ID_FPS: u32 = 1200;
 const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
 const ID_TRANSPORT: u32 = 1450;
+const ID_SUPER_SCREEN: u32 = 1540;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -104,6 +108,7 @@ impl Cmd {
             Cmd::BrowseFiles => 1514,
             Cmd::Chroma444 => 1515,
             Cmd::DisplayOff => 1516,
+            Cmd::SuperScreen(k) => ID_SUPER_SCREEN + k as u32,
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
             Cmd::Combo(k) => ID_COMBO + k as u32,
@@ -141,6 +146,7 @@ impl Cmd {
             1514 => Cmd::BrowseFiles,
             1515 => Cmd::Chroma444,
             1516 => Cmd::DisplayOff,
+            _ if at(ID_SUPER_SCREEN, SUPER_SCREENS.len()).is_some() => Cmd::SuperScreen(at(ID_SUPER_SCREEN, SUPER_SCREENS.len())?),
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
@@ -579,6 +585,15 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
             out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy.cover()).with_icon(Icon::Privacy));
             out.push(Entry::cmd("熄屏", Cmd::DisplayOff, st.privacy.dark()).with_icon(Icon::DisplayOff));
+            // A Mac host has no such monitor (its 熄屏 blacks out the displays it has).
+            if st.stream.is_some_and(|i| i.host_os == OS_WINDOWS) {
+                let items = SUPER_SCREENS
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (name, size))| Entry::cmd(*name, Cmd::SuperScreen(k), st.privacy.dark() && st.privacy.screen == *size))
+                    .collect();
+                out.push(Entry::sub("超级屏", Icon::Resolution, items));
+            }
             let has_img = crate::config::has_privacy_image();
             let mut img_items = vec![Entry::cmd(
                 if has_img { "更换图片…" } else { "选择图片…" },
@@ -1017,6 +1032,7 @@ mod tests {
         }
         let mut all = Vec::new();
         labels(&m, &mut all);
+        assert!(all.contains(&"超级屏") && all.contains(&"3840 × 2160（4K）"));
         // One display: no 显示器 submenu; no 垂直同步 on the Mac.
         assert!(!all.contains(&"显示器"));
         assert!(!all.contains(&"垂直同步"));
@@ -1028,6 +1044,7 @@ mod tests {
         fst.fullscreen = true;
         let w = menu(MenuKind::Full, &fst);
         assert!(matches!(&w[0], Entry::Sub { label, items, icon: Some(Icon::Display) } if label == "显示器" && items.len() == 2));
+        assert!(!w.iter().any(|e| matches!(e, Entry::Sub { label, .. } if label == "超级屏")), "Windows hosts only");
         // It ends with 退出全屏, 最小化, 断开连接.
         let tail: Vec<_> = w[w.len() - 3..]
             .iter()

@@ -387,6 +387,9 @@ pub struct Config {
     pub hosts: Vec<SavedHost>,
     pub host: HostConfig,
     pub ui: UiConfig,
+    /// Where files received on this computer go, as viewer and as host (an absolute path);
+    /// empty: the Downloads folder. Read at the start of each batch (files::chosen_dir).
+    pub save_dir: String,
 }
 
 static CONFIG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();

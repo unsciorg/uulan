@@ -5,6 +5,11 @@ public enum P {
     public static let version: UInt16 = 2
     public static let magic: UInt16 = 0x4C53
     public static let maxPayload = 1376
+    /// Video bytes per fragment once the viewer asked for small packets (smallPackets).
+    public static let smallPayload = 1176
+    /// Video packet flags: keyframe; fragments of smallPayload bytes.
+    public static let videoFlagKey: UInt8 = 1 << 0
+    public static let videoFlagSmall: UInt8 = 1 << 1
     public static let udpHeader = 8
     public static let videoHeader = 24
 
@@ -57,6 +62,8 @@ public enum P {
     public static let privacyImage: UInt8 = 0x25
     /// Host -> client: chroma subsampling changed mid-session (u8 0 = 4:2:0, 1 = 4:4:4).
     public static let chroma: UInt8 = 0x26
+    /// Client -> host: u8 1 = video in small packets (smallPayload) from the next frame on.
+    public static let smallPackets: UInt8 = 0x27
     /// First message of a file connection (u32 session token) instead of `hello`. The rest of
     /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
     /// 1 no such session, 2 file transfer not available in this host.
@@ -96,6 +103,8 @@ public enum P {
     /// Clipboard message formats (the payload's first byte; a payload without one is text).
     public static let clipText: UInt8 = 0
     public static let clipFiles: UInt8 = 1
+    /// A copied picture: the clipFiles payload with one PNG, fetched and put on the pasteboard.
+    public static let clipImage: UInt8 = 2
 
     // UDP
     public static let video: UInt8 = 0x10

@@ -5,6 +5,8 @@
 //! with UULAN_SOFTWARE_ENCODE=1, the picture is read back and converted on the CPU instead
 //! (`convert_cpu`) for the software encoder.
 //!
+//! An HDR monitor's desktop comes as FP16 scRGB and is turned into SDR first (hdr.rs).
+//!
 //! The D3D11 device is created on the adapter that drives the monitor: on hybrid laptops
 //! duplicating an output of the other GPU fails with DXGI_ERROR_UNSUPPORTED.
 
@@ -209,6 +211,12 @@ pub struct Capture {
     pub secure_desktop: bool,
     /// For the log: how setup went ("device reused, duplication 40 ms").
     pub setup: String,
+    /// `\\.\DISPLAYN` of the monitor (for its HDR settings).
+    gdi_name: String,
+    /// FP16 -> SDR for an HDR monitor, made when its first FP16 frame comes.
+    tonemap: Option<super::hdr::Tonemap>,
+    /// Times the desktop changed so far, also the changes we were too slow to take one by one.
+    pub updates: u64,
 }
 
 impl Capture {
@@ -261,6 +269,9 @@ impl Capture {
                 lost_logged: false,
                 secure_desktop: false,
                 setup: String::new(),
+                gdi_name: String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string(),
+                tonemap: None,
+                updates: 0,
             };
             super::desktop::follow();
             if let Err(e) = c.duplicate() {
@@ -279,9 +290,15 @@ impl Capture {
 
     unsafe fn duplicate(&mut self) -> Result<()> {
         self.dup = None;
+        // An HDR monitor: its own FP16 (hdr.rs), not an 8-bit image clipped by Windows.
+        let formats: &[DXGI_FORMAT] = if super::hdr::active(&self.output) {
+            &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]
+        } else {
+            &[DXGI_FORMAT_B8G8R8A8_UNORM]
+        };
         let dup = match self.output.cast::<IDXGIOutput5>() {
             Ok(o5) => o5
-                .DuplicateOutput1(&self.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
+                .DuplicateOutput1(&self.device, 0, formats)
                 .or_else(|_| self.output.DuplicateOutput(&self.device)),
             Err(_) => self.output.DuplicateOutput(&self.device),
         }
@@ -365,17 +382,21 @@ impl Capture {
         if info.LastPresentTime == 0 {
             return Ok(None);
         }
+        self.updates += info.AccumulatedFrames.max(1) as u64;
         let tex: ID3D11Texture2D = res.ok_or_else(|| anyhow!("no desktop surface"))?.cast()?;
         let mut d = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut d);
-        if self.src.as_ref().map(|s| (s.1, s.2)) != Some((d.Width, d.Height)) {
+        // An HDR monitor's FP16 image is kept as the SDR BGRA one made from it.
+        let fp16 = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let format = if fp16 { DXGI_FORMAT_B8G8R8A8_UNORM } else { d.Format };
+        if self.src.as_ref().map(|s| (s.1, s.2)) != Some((d.Width, d.Height)) || self.src_format != format {
             self.vp = None;
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: d.Width,
                 Height: d.Height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: d.Format,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -385,9 +406,18 @@ impl Capture {
             let mut t = None;
             self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("capture copy texture")?;
             self.src = Some((t.unwrap(), d.Width, d.Height));
-            self.src_format = d.Format;
+            self.src_format = format;
         }
-        self.ctx.CopyResource(&self.src.as_ref().unwrap().0, &tex);
+        let src = self.src.as_ref().unwrap().0.clone();
+        if fp16 {
+            if self.tonemap.is_none() {
+                self.tonemap = Some(super::hdr::Tonemap::new(&self.device, &self.gdi_name)?);
+                super::log(format!("{} is in HDR mode: its FP16 desktop is turned into SDR", self.gdi_name));
+            }
+            self.tonemap.as_mut().unwrap().run(&self.device, &self.ctx, &tex, &src, (d.Width, d.Height))?;
+        } else {
+            self.ctx.CopyResource(&src, &tex);
+        }
         self.src_rotated = false;
         self.pointer.drawn = None; // a fresh picture: the pointer isn't in it
         let mut now = 0i64;

@@ -128,6 +128,14 @@ impl uulan_ui::HostBackend for WinHost {
         }]
     }
 
+    fn autostart(&self) -> Option<bool> {
+        Some(crate::autostart::enabled())
+    }
+
+    fn set_autostart(&self, on: bool) -> Result<(), String> {
+        crate::autostart::set(on)
+    }
+
     /// Installs the service (UAC prompt), then starts the app again: the system host needs the
     /// port this app is listening on.
     fn open_permission_settings(&self, _index: usize) {

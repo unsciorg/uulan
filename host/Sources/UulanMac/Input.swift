@@ -76,7 +76,18 @@ final class InputInjector {
     /// into Globe shortcuts (Globe+D dictation, Globe+E emoji, Globe+M menu bar) and made system
     /// hotkeys such as Cmd+Space or Ctrl+Space stop matching.
     private func applyModifiersLocked(to ev: CGEvent) {
-        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(modifiers)
+        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(heldFlagsLocked(inherited: ev.flags))
+    }
+
+    /// The held modifiers as a real keyboard reports them: also which key it is (left or right;
+    /// some apps tell press from release by that bit alone), and Caps Lock while it is on. The lock
+    /// is the Mac's own state (its light), not a key we hold: without it every letter typed from the
+    /// viewer stayed lowercase.
+    private func heldFlagsLocked(inherited: CGEventFlags) -> CGEventFlags {
+        var f = modifiers
+        for kc in pressedKeys { f.formUnion(KeyMap.deviceFlag(kc)) }
+        if capsLockOn() ?? inherited.contains(.maskAlphaShift) { f.insert(.maskAlphaShift) }
+        return f
     }
 
     private var flagDiag = 0
@@ -90,7 +101,7 @@ final class InputInjector {
             flagDiag += 1
             log("key flags: dropped inherited 0x\(String(extra.rawValue, radix: 16)) on mac key 0x\(String(kc, radix: 16))")
         }
-        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(modifiers).union(auto)
+        ev.flags = ev.flags.intersection(.maskNonCoalesced).union(heldFlagsLocked(inherited: ev.flags)).union(auto)
     }
 
     private func activeDragLocked() -> (button: UInt8, type: CGEventType, cgButton: CGMouseButton, press: ActivePress)? {
@@ -243,6 +254,9 @@ final class InputInjector {
         }
         // A "repeat" for a key we never saw go down is a fresh press (its earlier key-up was lost).
         let isRepeat = isRepeat && pressedKeys.contains(kc)
+        // Windows repeats a held Shift; a Mac keyboard never does, and an app that takes every
+        // change of a modifier key as a press or release would see it let go.
+        if down && KeyMap.modifierFlag(kc) != nil && pressedKeys.contains(kc) { return }
         if let flag = KeyMap.modifierFlag(kc) {
             if down { pressedKeys.insert(kc) } else { pressedKeys.remove(kc) }
             // A flag stays set while either the left or right key is held.
@@ -307,16 +321,32 @@ final class InputInjector {
         }
     }
 
-    private func toggleCapsLock() {
+    /// The HID system, kept open: Caps Lock is asked for with every event (about 1.5 us).
+    private lazy var hid: io_connect_t = {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        guard service != 0 else { return }
+        guard service != 0 else { return 0 }
         defer { IOObjectRelease(service) }
         var connect: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 1 /* kIOHIDParamConnectType */, &connect) == KERN_SUCCESS else { return }
-        defer { IOServiceClose(connect) }
-        var state = false
-        IOHIDGetModifierLockState(connect, 1 /* kIOHIDCapsLockState */, &state)
-        IOHIDSetModifierLockState(connect, 1, !state)
+        guard IOServiceOpen(service, mach_task_self_, 1 /* kIOHIDParamConnectType */, &connect) == KERN_SUCCESS else {
+            log("Caps Lock state: can't open IOHIDSystem")
+            return 0
+        }
+        return connect
+    }()
+
+    deinit {
+        if hid != 0 { IOServiceClose(hid) }
+    }
+
+    private func capsLockOn() -> Bool? {
+        var on = false
+        guard hid != 0, IOHIDGetModifierLockState(hid, 1 /* kIOHIDCapsLockState */, &on) == KERN_SUCCESS else { return nil }
+        return on
+    }
+
+    private func toggleCapsLock() {
+        guard let on = capsLockOn() else { return }
+        IOHIDSetModifierLockState(hid, 1, !on)
     }
 }
 
@@ -331,6 +361,21 @@ enum KeyMap {
         case 0x3A, 0x3D: return .maskAlternate
         case 0x37, 0x36: return .maskCommand
         default: return nil
+        }
+    }
+
+    /// The bit that says which of the two keys it is (NX_DEVICE...KEYMASK).
+    static func deviceFlag(_ kc: UInt16) -> CGEventFlags {
+        switch kc {
+        case 0x3B: return CGEventFlags(rawValue: 0x0001)   // left Control
+        case 0x38: return CGEventFlags(rawValue: 0x0002)   // left Shift
+        case 0x3C: return CGEventFlags(rawValue: 0x0004)   // right Shift
+        case 0x37: return CGEventFlags(rawValue: 0x0008)   // left Command
+        case 0x36: return CGEventFlags(rawValue: 0x0010)   // right Command
+        case 0x3A: return CGEventFlags(rawValue: 0x0020)   // left Option
+        case 0x3D: return CGEventFlags(rawValue: 0x0040)   // right Option
+        case 0x3E: return CGEventFlags(rawValue: 0x2000)   // right Control
+        default: return []
         }
     }
 
@@ -414,6 +459,7 @@ enum KeyMap {
         0xE02E: 0x49,  // Volume Down
         0xE030: 0x48,  // Volume Up
         0xE035: 0x4B,  // KP /
+        0xE036: 0x3C,  // Right Shift: the Windows viewer up to 0.5.0 sends it as extended
         0xE037: 0x69,  // Print Screen -> F13
         0xE038: 0x3D,  // Right Alt -> Right Option
         0xE047: 0x73,  // Home

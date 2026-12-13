@@ -293,6 +293,8 @@ impl Injector {
     }
 
     pub fn key(&self, sc: u16, down: bool) {
+        // The right Shift as Windows viewers up to 0.5.0 send it; it is not an extended key.
+        let sc = if sc == 0xE036 { 0x36 } else { sc };
         let mut st = self.state.lock().unwrap();
         if down {
             st.keys.insert(sc);

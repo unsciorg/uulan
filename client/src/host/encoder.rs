@@ -193,7 +193,10 @@ fn debug() -> bool {
     *D.get_or_init(|| std::env::var_os("UULAN_ENC_DEBUG").is_some())
 }
 
-unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32) {
+/// `fast`: the encoder's fastest preset. Quick Sync defaults to a balanced one, which on the older
+/// iGPUs (UHD 630) takes 20 ms for a 2304x1440 H.264 picture and 35 ms for an HEVC one: too slow
+/// for 60 fps, and at LAN bitrates the preset makes no visible difference.
+unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32, fast: bool) {
     let set = |g: &GUID, v: VARIANT| {
         let r = c.SetValue(g, &v);
         if debug() {
@@ -207,6 +210,9 @@ unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32) {
     // Keyframes only on request (loss, new viewer): an endless GOP.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.max(1) * 600));
     set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
+    if fast {
+        set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
+    }
 }
 
 unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
@@ -244,8 +250,9 @@ unsafe fn setup(
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
             .context("encoder rejected the capture device")?;
         let codec: Option<ICodecAPI> = mft.cast().ok();
+        let intel = attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) == "VEN_8086";
         if let Some(c) = &codec {
-            configure(c, fps, kbps);
+            configure(c, fps, kbps, intel);
         }
         let subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         let ot = video_type(&subtype, w, h, fps)?;
@@ -256,7 +263,7 @@ unsafe fn setup(
         let it = video_type(&MFVideoFormat_NV12, w, h, fps)?;
         mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
         if let Some(c) = &codec {
-            configure(c, fps, kbps);
+            configure(c, fps, kbps, intel);
         }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -277,13 +284,9 @@ unsafe fn setup_sw(a: &IMFActivate, w: u32, h: u32, fps: u32, kbps: u32) -> Resu
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
         }
         let codec: Option<ICodecAPI> = mft.cast().ok();
-        let tune = |c: &ICodecAPI| {
-            configure(c, fps, kbps);
-            // As fast as it goes: the CPU also captures and converts every picture.
-            let _ = c.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
-        };
+        // As fast as it goes: the CPU also captures and converts every picture.
         if let Some(c) = &codec {
-            tune(c);
+            configure(c, fps, kbps, true);
         }
         // The output type goes first with this encoder.
         let ot = video_type(&MFVideoFormat_H264, w, h, fps)?;
@@ -295,7 +298,7 @@ unsafe fn setup_sw(a: &IMFActivate, w: u32, h: u32, fps: u32, kbps: u32) -> Resu
         let _ = it.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
         mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
         if let Some(c) = &codec {
-            tune(c);
+            configure(c, fps, kbps, true);
         }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;

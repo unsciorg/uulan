@@ -8,7 +8,7 @@ final class CursorMonitor {
     private var timer: Timer?
     private var lastId: UInt32 = 0
     private var sent: Set<UInt32> = []
-    private let scale: Double
+    private var scale: Double
     private let send: (_ type: UInt8, _ payload: [UInt8]) -> Void
     private let lock = NSLock()
     private var stopped = false
@@ -19,15 +19,27 @@ final class CursorMonitor {
         self.send = send
     }
 
-    private var isStopped: Bool {
+    private func state() -> (stopped: Bool, scale: Double) {
         lock.lock()
         defer { lock.unlock() }
-        return stopped
+        return (stopped, scale)
+    }
+
+    /// Updates stream pixels per display point after a stream resize and pushes a re-scaled cursor.
+    func updateScale(_ newScale: Double) {
+        guard newScale.isFinite, newScale > 0 else { return }
+        lock.lock()
+        let shouldPoll = !stopped && newScale != scale
+        if shouldPoll { scale = newScale }
+        lock.unlock()
+        if shouldPoll {
+            DispatchQueue.main.async { [weak self] in self?.poll() }
+        }
     }
 
     func start() {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, !self.isStopped else { return }
+            guard let self = self, !self.state().stopped else { return }
             let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.poll() }
             RunLoop.main.add(t, forMode: .common)
             self.timer = t
@@ -46,7 +58,8 @@ final class CursorMonitor {
     }
 
     private func poll() {
-        guard !isStopped else { return }
+        let (stopped, scale) = state()
+        guard !stopped else { return }
         guard let cursor = NSCursor.currentSystem else { return }
         let image = cursor.image
         let size = image.size

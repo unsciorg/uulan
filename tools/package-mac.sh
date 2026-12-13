@@ -37,6 +37,9 @@ rm -rf $tmp
 mkdir -p $tmp/Contents/MacOS $tmp/Contents/Resources
 cp $BIN $tmp/Contents/MacOS/uulan
 cp client/macos/AppIcon.icns $tmp/Contents/Resources/
+# 开机启动 (SMAppService.agent): starts the app in the menu bar at login.
+mkdir -p $tmp/Contents/Library/LaunchAgents
+cp client/macos/login.plist $tmp/Contents/Library/LaunchAgents/io.github.jizizr.uulan.login.plist
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" client/macos/Info.plist > $tmp/Contents/Info.plist
 printf 'APPL????' > $tmp/Contents/PkgInfo
 if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then

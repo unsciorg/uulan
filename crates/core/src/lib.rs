@@ -13,6 +13,7 @@ pub mod proto;
 pub mod session;
 pub mod session_ui;
 pub mod update;
+pub mod wetype;
 
 use std::sync::OnceLock;
 

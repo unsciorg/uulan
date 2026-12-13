@@ -117,6 +117,9 @@ void uulan_net_visible(const UulanNet *h, bool visible);
 void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
 /// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
 void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
+/// 超级屏: mode 2 with the size of the virtual monitor a Windows host shows meanwhile (pixels,
+/// scale in percent) instead of this viewer's screen.
+void uulan_net_super_screen(const UulanNet *h, uint16_t w, uint16_t hgt, uint16_t scale);
 /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if already shown).
 void uulan_net_sync_privacy_image(const UulanNet *h);
 /// Saves or clears (NULL/0) the viewer's privacy-screen picture; returns NULL on success or error
@@ -144,6 +147,7 @@ bool uulan_files_cancel_all(uint64_t viewer);
 char *uulan_files_transfer_status(uint64_t viewer);
 
 char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+char *uulan_viewer_offer_image(uint64_t viewer, const uint8_t *png, size_t len);
 void uulan_viewer_clear_files(uint64_t viewer);
 bool uulan_viewer_file_connect(uint64_t viewer, const char *host, uint16_t port, uint32_t token, char **err);
 void uulan_viewer_file_close(uint64_t viewer);

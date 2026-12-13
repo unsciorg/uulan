@@ -168,6 +168,10 @@ pub struct AppState {
     pub session_epoch: u64,
     pub log_export: LogExport,
     pub update: UpdateState,
+    /// 开机启动 as the system has it (None: not offered), being changed, and why that failed.
+    pub autostart: Option<bool>,
+    pub autostart_busy: bool,
+    pub autostart_error: Option<String>,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
 }
@@ -175,6 +179,44 @@ pub struct AppState {
 /// The warning of a missing permission that has one.
 fn perm_warning(perms: &[Permission]) -> Option<PermissionWarning> {
     perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)
+}
+
+/// A connection that would show this computer inside itself, endlessly: to its own address, or
+/// back to the computer that is controlling it right now.
+struct LoopCheck {
+    peer: Option<std::net::Ipv4Addr>,
+    peer_name: Option<String>,
+    same_name: bool,
+}
+
+impl LoopCheck {
+    /// Why not to connect to `addr` (resolving a name may take a moment: the session thread).
+    fn refuse(&self, addr: &str, port: u16) -> Option<String> {
+        use std::net::{IpAddr, ToSocketAddrs};
+        let ips: Vec<std::net::Ipv4Addr> = (addr, port)
+            .to_socket_addrs()
+            .map(|a| {
+                a.filter_map(|s| match s.ip() {
+                    IpAddr::V4(v) => Some(v),
+                    IpAddr::V6(_) => None,
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ip) = ips.iter().find(|ip| discovery::is_this_computer(**ip)) {
+            return Some(format!(
+                "{ip} 是这台电脑自己的地址：连自己会让画面一层套一层地无限嵌套。请连接另一台电脑；\
+                 如果是以前保存的设备，它的地址可能已经变了，请在上方列表里重新选它"
+            ));
+        }
+        if self.same_name || self.peer.is_some_and(|p| ips.contains(&p)) {
+            let who = self.peer_name.clone().map_or_else(|| self.peer.map(|p| p.to_string()).unwrap_or_default(), |n| format!("「{n}」"));
+            return Some(format!(
+                "{who}正在控制这台电脑，再从这里连回它，两边画面会互相套住、无限嵌套。请先在任意一边断开那次控制"
+            ));
+        }
+        None
+    }
 }
 
 /// "addr" or "addr:port" -> (addr, port).
@@ -221,6 +263,7 @@ impl AppState {
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         crate::update::spawn(crate::view::app_version(), tx.clone());
+        let autostart = platform.host.as_ref().and_then(|h| h.autostart());
         AppState {
             platform,
             cfg,
@@ -240,6 +283,9 @@ impl AppState {
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
+            autostart,
+            autostart_busy: false,
+            autostart_error: None,
             tx,
             _rx: rx_task,
         }
@@ -268,6 +314,9 @@ impl AppState {
             session_epoch: 0,
             log_export: LogExport::Idle,
             update: UpdateState::default(),
+            autostart: None,
+            autostart_busy: false,
+            autostart_error: None,
             tx,
             _rx: rx_task,
         }
@@ -587,8 +636,19 @@ impl AppState {
         };
         let (c2, run) = (ctl.clone(), self.platform.run_session.clone());
         let (addr, port, password) = (req.addr.clone(), req.port, req.password.clone());
+        let loopback = self.loop_check(&req.addr);
         let spawned = std::thread::Builder::new().name("session".into()).spawn(move || {
-            let end = run(req, c2);
+            let end = match loopback.refuse(&req.addr, req.port) {
+                Some(why) => SessionEnd {
+                    settings: req.settings.clone(),
+                    display_id: req.display_id,
+                    host_name: None,
+                    displays: Vec::new(),
+                    host_os: None,
+                    error: Some(why),
+                },
+                None => run(req, c2),
+            };
             let _ = tx.unbounded_send(Msg::SessionDone(end));
         });
         match spawned {
@@ -601,6 +661,29 @@ impl AppState {
             Err(e) => self.set_message(true, format!("无法启动会话线程：{e}")),
         }
         cx.notify();
+    }
+
+    /// What tells a connection that would loop back: the computer controlling this one right now
+    /// (its address, and its name when known) and whether `target` is known to be it by name.
+    fn loop_check(&self, target: &str) -> LoopCheck {
+        let peer = self.host_peer.as_deref().and_then(|p| p.split(" · ").next()).and_then(|s| s.trim().parse().ok());
+        let name_of = |ip: std::net::Ipv4Addr| {
+            self.found
+                .iter()
+                .find(|f| f.addr == ip)
+                .map(|f| f.name.clone())
+                .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == ip.to_string()).map(|h| h.name.clone()))
+                .filter(|n| !n.is_empty())
+        };
+        let peer_name = peer.and_then(name_of);
+        // The same computer reached on another of its addresses (wired and Wi-Fi).
+        let target_name = target
+            .parse()
+            .ok()
+            .and_then(name_of)
+            .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == target).map(|h| h.name.clone()));
+        let same_name = peer_name.is_some() && target_name == peer_name;
+        LoopCheck { peer, peer_name, same_name }
     }
 
     pub fn stop_session(&mut self) {
@@ -651,6 +734,37 @@ impl AppState {
 
     fn host(&self) -> Option<Arc<dyn HostBackend>> {
         self.platform.host.clone()
+    }
+
+    /// Reads 开机启动 again (it can be changed in Task Manager or System Settings too).
+    pub fn refresh_autostart(&mut self) {
+        if !self.autostart_busy {
+            self.autostart = self.host().and_then(|h| h.autostart());
+        }
+    }
+
+    /// 开机启动 switched in 设置: may wait for a UAC prompt or System Settings.
+    pub fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(h) = self.host() else { return };
+        self.autostart_busy = true;
+        self.autostart_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = h.set_autostart(on);
+                    (r, h.autostart())
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.autostart_busy = false;
+                s.autostart = r.1;
+                s.autostart_error = r.0.err();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 允许被控 is on but a system permission it needs (macOS: Screen Recording, Accessibility)
@@ -802,5 +916,24 @@ impl AppState {
             None => "（无网络）".into(),
         };
         format!("uulan {}  地址 {}  密码 {}", self.platform.device_name, addr, self.cfg.host.password)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoopCheck;
+
+    #[test]
+    fn refuses_connections_that_loop_back() {
+        let none = LoopCheck { peer: None, peer_name: None, same_name: false };
+        assert!(none.refuse("127.0.0.1", 47800).unwrap().contains("自己的地址"));
+        assert!(none.refuse("localhost", 47800).is_some());
+        assert!(none.refuse("203.0.113.9", 47800).is_none());
+        let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), same_name: false };
+        assert!(controlled.refuse("203.0.113.9", 47800).unwrap().contains("「MacMini」正在控制这台电脑"));
+        assert!(controlled.refuse("203.0.113.10", 47800).is_none());
+        // The same computer on another of its addresses, known by name.
+        let by_name = LoopCheck { same_name: true, ..controlled };
+        assert!(by_name.refuse("203.0.113.10", 47800).is_some());
     }
 }

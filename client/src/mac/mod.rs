@@ -32,6 +32,8 @@ extern "C" {
     fn ls_hevc_444_supported() -> bool;
     fn ls_monitors_json() -> *mut c_char;
     fn ls_permissions() -> u32;
+    fn ls_autostart() -> i32;
+    fn ls_set_autostart(on: bool) -> *mut c_char;
     fn ls_open_permission_settings(kind: i32);
     fn ls_host_start(port: u16, password: *const c_char, cb: EventCb, ctx: *mut c_void) -> *mut c_char;
     fn ls_host_stop();
@@ -162,6 +164,23 @@ pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: 
         eprintln!("copied here: {} ({:?} files, {:?} bytes), clip {}", c.label(), c.files, c.total, c.id);
         c
     };
+    let b = clip.encode().into_boxed_slice();
+    *len = b.len();
+    Box::into_raw(b) as *mut u8
+}
+
+/// Swift (host session, off the main thread): a picture was copied on this Mac (`png`: PNG
+/// bytes). Keeps it for the viewer and returns the Clipboard message that announces it (free with
+/// uulan_free_bytes); null when it is too big to sync.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_offer_image(png: *const u8, png_len: usize, len: *mut usize) -> *mut u8 {
+    if png.is_null() || png_len == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(clip) = HOST_SHELF.offer_image(std::slice::from_raw_parts(png, png_len)) else {
+        return std::ptr::null_mut();
+    };
+    eprintln!("copied here: a picture ({png_len} bytes), clip {}", clip.id);
     let b = clip.encode().into_boxed_slice();
     *len = b.len();
     Box::into_raw(b) as *mut u8
@@ -321,14 +340,30 @@ extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
             }
         }
         Some("file_pull") => {
-            let Some(link) = host_file_link(token) else { return };
             let paths: Vec<PathBuf> =
                 v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-            if paths.is_empty() {
-                link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
-            } else {
-                link.send(paths);
-            }
+            let own = v["viewers"].as_bool().unwrap_or(false);
+            // The viewer asks as soon as its file connection is answered, which can be just before
+            // it is in HOST_FILES: wait for it, off the main thread.
+            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let link = loop {
+                    if let Some(l) = host_file_link(token) {
+                        break l;
+                    }
+                    if std::time::Instant::now() >= until {
+                        return eprintln!("file pull without a file connection");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                if own {
+                    link.notice("对方剪贴板里现在是你这台电脑刚复制的文件：要传给对方，直接在对方 Mac 里按 ⌘V 粘贴；要接收对方的文件，先在对方访达里选中它按 ⌘C");
+                } else if paths.is_empty() {
+                    link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
+                } else {
+                    link.send(paths);
+                }
+            });
         }
         Some("session_end") => {
             end_host_file_session(token);
@@ -350,6 +385,18 @@ pub fn run_host_cli(port: u16, password: &str) -> anyhow::Result<()> {
 }
 
 impl HostBackend for MacHost {
+    fn autostart(&self) -> Option<bool> {
+        match unsafe { ls_autostart() } {
+            1 => Some(true),
+            0 | 2 => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_autostart(&self, on: bool) -> Result<(), String> {
+        take(unsafe { ls_set_autostart(on) }).map_or(Ok(()), Err)
+    }
+
     fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
         *HOST_STATUS.lock().unwrap() = Some(on_status);
         let pw = cstr(password);
@@ -559,12 +606,13 @@ enum FileJob {
 /// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
 const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
-/// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*).
-fn privacy_cmd(mode: u8) -> &'static str {
-    match mode {
-        proto::PRIVACY_MODE_COVER => "privacy_on",
-        proto::PRIVACY_MODE_DISPLAYS_OFF => "privacy_dark",
-        _ => "privacy_off",
+/// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*), with the size of 超级屏.
+fn privacy_cmd(mode: u8, screen: Option<crate::session::Screen>) -> String {
+    match (mode, screen) {
+        (proto::PRIVACY_MODE_COVER, _) => "privacy_on".into(),
+        (proto::PRIVACY_MODE_DISPLAYS_OFF, Some((w, h, scale))) => format!("super_screen {w} {h} {scale}"),
+        (proto::PRIVACY_MODE_DISPLAYS_OFF, None) => "privacy_dark".into(),
+        _ => "privacy_off".into(),
     }
 }
 
@@ -751,7 +799,7 @@ impl MacSession {
             self.ensure_file_link();
         }
         if let Some(mode) = self.privacy.reapply() {
-            self.viewer_cmd(privacy_cmd(mode)); // the host turned it off with the old session
+            self.viewer_cmd(&privacy_cmd(mode, self.privacy.screen)); // the host turned it off with the old session
         }
 
         self.req.display_id = display_id;
@@ -915,7 +963,14 @@ impl MacSession {
                 let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
                 let (send, note) = self.privacy.toggle(mode);
                 self.toast(note);
-                self.viewer_cmd(privacy_cmd(send));
+                self.viewer_cmd(&privacy_cmd(send, self.privacy.screen));
+            }
+            Cmd::SuperScreen(k) => {
+                if let Some((_, screen)) = crate::session::SUPER_SCREENS.get(k) {
+                    let (send, note) = self.privacy.super_screen(*screen);
+                    self.toast(note);
+                    self.viewer_cmd(&privacy_cmd(send, self.privacy.screen));
+                }
             }
             Cmd::PickPrivacyImage => self.viewer_cmd("pick_privacy_image"),
             Cmd::ClearPrivacyImage => match crate::config::set_privacy_image(None) {

@@ -54,6 +54,7 @@ fn main() {
         "CoreVideo",
         "IOKit",
         "ScreenCaptureKit",
+        "ServiceManagement",
         "SystemConfiguration",
         "VideoToolbox",
     ] {

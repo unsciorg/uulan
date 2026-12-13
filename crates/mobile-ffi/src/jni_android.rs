@@ -22,7 +22,7 @@ use crate::{
     files_fetch_impl, files_list_clip_impl, files_list_dir_impl, files_send_impl, files_transfer_status_impl,
     mobile_build_params_impl, mobile_config_load_impl, mobile_config_save_impl, mobile_discover_impl,
     mobile_init_impl, net_clipboard_files_impl, net_close_impl, net_connect_impl, net_info_impl, net_start_impl,
-    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl,
+    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl, viewer_offer_image_impl,
     NetSession,
 };
 use uulan_core::files::ClipFiles;
@@ -777,6 +777,20 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerOfferFiles<'a>(
 ) -> jni::sys::jstring {
     let s = jstr_to_string(&mut env, &paths_json);
     match viewer_offer_files_impl(viewer as u64, &s) {
+        Some(out) => new_jstring(&mut env, &out),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_viewerOfferImage<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    viewer: jlong,
+    png: jni::objects::JByteArray<'a>,
+) -> jni::sys::jstring {
+    let Ok(bytes) = env.convert_byte_array(&png) else { return std::ptr::null_mut() };
+    match viewer_offer_image_impl(viewer as u64, &bytes) {
         Some(out) => new_jstring(&mut env, &out),
         None => std::ptr::null_mut(),
     }

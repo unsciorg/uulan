@@ -4,6 +4,7 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UulanAppleCore
 
 struct RemoteCursorShape {
@@ -101,6 +102,8 @@ final class SessionViewModel: ObservableObject {
     private var stagedSendURLs: [URL] = []
     private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
     private var lastAppliedRemoteText: String?
+    /// Counts clipboard changes on either side: a picture still being fetched is dropped when it moves.
+    private var hostClipGen: UInt64 = 0
 
     private let onSettingsChanged: (UulanConnectionSettings, Bool) -> Void
     private let onMobilePrefsChanged: (MobileControlPrefs) -> Void
@@ -323,9 +326,8 @@ final class SessionViewModel: ObservableObject {
         case let .clipboard(text):
             applyRemoteClipboard(text)
         case let .clipboardFiles(json):
-            if let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
-               let label = obj["label"] as? String, !label.isEmpty {
-                showToast("对方复制了\(label)，可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+            if let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] {
+                onHostCopied(obj)
             }
         case let .privacy(state, note):
             privacyState = state
@@ -816,14 +818,82 @@ final class SessionViewModel: ObservableObject {
         let pb = UIPasteboard.general
         guard pb.changeCount != lastPasteboardChangeCount else { return }
         lastPasteboardChangeCount = pb.changeCount
+        hostClipGen &+= 1
+        if !pb.hasStrings && pb.hasImages && info.fileClipBidir {
+            sendLocalImage(pb)
+            return
+        }
         guard let text = pb.string, !text.isEmpty else { return }
         if text == lastAppliedRemoteText { return }
         lastAppliedRemoteText = text
         session.clipboard(text)
     }
 
+    /// A picture copied on this phone (Photos' Copy, a screenshot's Copy and Delete): kept for the
+    /// host as PNG and announced, so it pastes there like one copied there.
+    private func sendLocalImage(_ pb: UIPasteboard) {
+        let png = pb.data(forPasteboardType: UTType.png.identifier) ?? pb.image?.pngData()
+        guard let png, !png.isEmpty else { return }
+        let vid = viewerId
+        let sess = session
+        ensureFileLinkAsync { [weak self] ok in
+            guard let self, ok, !self.isClosed else { return }
+            self.fileQueue.async {
+                ViewerSession.clearViewerFiles(viewerId: vid)
+                if let clipJson = ViewerSession.offerViewerImage(viewerId: vid, png: png) {
+                    sess.clipboardFiles(clipJson)
+                } else {
+                    sess.withdrawClipboardFiles()
+                    DispatchQueue.main.async { self.showToast("图片太大，没有同步到对方") }
+                }
+            }
+        }
+    }
+
+    /// Something was copied on the host (files or a picture; empty: withdrawn). A picture is
+    /// fetched and put on this phone's pasteboard; files not too big are received right away.
+    private func onHostCopied(_ clip: [String: Any]) {
+        hostClipGen &+= 1
+        guard settings.clipboard, let tops = clip["tops"] as? [[Any]], !tops.isEmpty,
+              let clipId = (clip["id"] as? NSNumber)?.uint32Value, clipId != 0 else { return }
+        let label = clip["label"] as? String ?? "\(tops.count) 项"
+        if clip["image"] as? Bool == true {
+            let gen = hostClipGen
+            let vid = viewerId
+            ensureFileLinkAsync { [weak self] ok in
+                guard let self, ok else { return }
+                self.fileQueue.async {
+                    let r = ViewerSession.fetchViewerClip(viewerId: vid, clip: clipId)
+                    var png: Data?
+                    if case let .success(paths) = r, let p = paths.first {
+                        png = FileManager.default.contents(atPath: p)
+                        try? FileManager.default.removeItem(atPath: p)
+                    }
+                    DispatchQueue.main.async {
+                        guard !self.isClosed, gen == self.hostClipGen, let png, !png.isEmpty else { return }
+                        UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
+                        self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
+                        self.showToast("已复制对方的图片，可直接粘贴")
+                    }
+                }
+            }
+            return
+        }
+        let total = (clip["total"] as? NSNumber)?.uint64Value
+        if let total, total <= Self.autoReceiveLimit {
+            pullRemoteCopiedFiles(quiet: true)
+            showToast("正在接收对方复制的\(label)…")
+        } else {
+            showToast("对方复制了\(label)（较大），可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+        }
+    }
+
+    /// Files copied on the host up to this size are received without asking.
+    private static let autoReceiveLimit: UInt64 = 100 << 20
+
     private func applyRemoteClipboard(_ text: String) {
         guard settings.clipboard else { return }
+        hostClipGen &+= 1
         lastAppliedRemoteText = text
         UIPasteboard.general.string = text
         lastPasteboardChangeCount = UIPasteboard.general.changeCount
@@ -925,7 +995,7 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    func pullRemoteCopiedFiles() {
+    func pullRemoteCopiedFiles(quiet: Bool = false) {
         ensureFileLinkAsync { [weak self] ok in
             guard let self else { return }
             guard ok else {
@@ -933,7 +1003,7 @@ final class SessionViewModel: ObservableObject {
                 return
             }
             self.session.filePull()
-            self.showToast("正在请求对方发送复制的文件…")
+            if !quiet { self.showToast("正在请求对方发送复制的文件…") }
         }
     }
 

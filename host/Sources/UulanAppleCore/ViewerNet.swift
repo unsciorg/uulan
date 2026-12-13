@@ -249,6 +249,8 @@ public struct UulanViewerFFI {
     public var visible: (_ handle: OpaquePointer, _ visible: Bool) -> Void
     /// P.privacyMode*: 0 off, 1 black cover, 2 displays dark (熄屏).
     public var privacy: (_ handle: OpaquePointer, _ mode: UInt8) -> Void
+    /// 超级屏: displays dark, with a virtual monitor of this size (pixels, scale %) on a Windows host.
+    public var superScreen: (_ handle: OpaquePointer, _ w: UInt16, _ h: UInt16, _ scale: UInt16) -> Void
     /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown).
     public var syncPrivacyImage: (_ handle: OpaquePointer) -> Void
     public var filePull: (_ handle: OpaquePointer) -> Void
@@ -259,6 +261,8 @@ public struct UulanViewerFFI {
 
     public var clipDecode: (_ bytes: [UInt8]) -> String?
     public var offerViewerFiles: (_ viewerId: UInt64, _ pathsJson: String) -> String?
+    /// A picture copied here (PNG bytes) -> the clip JSON to announce ("image": true), nil when too big.
+    public var offerViewerImage: (_ viewerId: UInt64, _ png: [UInt8]) -> String? = { _, _ in nil }
     public var clearViewerFiles: (_ viewerId: UInt64) -> Void
     public var connectViewerFileLink: (_ viewerId: UInt64, _ host: String, _ port: UInt16, _ token: UInt32) -> Result<Void, ViewerError>
     public var closeViewerFileLink: (_ viewerId: UInt64) -> Void
@@ -286,6 +290,7 @@ public struct UulanViewerFFI {
         viewport: @escaping (_ handle: OpaquePointer, _ width: UInt32, _ height: UInt32) -> Void,
         visible: @escaping (_ handle: OpaquePointer, _ visible: Bool) -> Void,
         privacy: @escaping (_ handle: OpaquePointer, _ mode: UInt8) -> Void,
+        superScreen: @escaping (_ handle: OpaquePointer, _ w: UInt16, _ h: UInt16, _ scale: UInt16) -> Void = { _, _, _, _ in },
         syncPrivacyImage: @escaping (_ handle: OpaquePointer) -> Void = { _ in },
         filePull: @escaping (_ handle: OpaquePointer) -> Void,
         requestKeyframe: @escaping (_ handle: OpaquePointer, _ throttled: Bool) -> Void,
@@ -320,6 +325,7 @@ public struct UulanViewerFFI {
         self.viewport = viewport
         self.visible = visible
         self.privacy = privacy
+        self.superScreen = superScreen
         self.syncPrivacyImage = syncPrivacyImage
         self.filePull = filePull
         self.requestKeyframe = requestKeyframe
@@ -371,6 +377,7 @@ public struct UulanViewerFFI {
         viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
         visible: { h, vis in uulan_net_visible(h, vis) },
         privacy: { h, mode in uulan_net_privacy_mode(h, mode) },
+        superScreen: { h, w, hgt, scale in uulan_net_super_screen(h, w, hgt, scale) },
         syncPrivacyImage: { h in uulan_net_sync_privacy_image(h) },
         filePull: { h in uulan_net_file_pull(h) },
         requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
@@ -424,7 +431,11 @@ public struct UulanViewerFFI {
 
     public static var shared: UulanViewerFFI = {
         #if os(macOS)
-        return macOSDefault
+        var f = macOSDefault
+        f.offerViewerImage = { viewerId, png in
+            png.withUnsafeBufferPointer { takeCString(uulan_viewer_offer_image(viewerId, $0.baseAddress, $0.count)) }
+        }
+        return f
         #else
         return unconfigured
         #endif
@@ -728,6 +739,10 @@ public final class ViewerSession {
         return ffi.offerViewerFiles(viewerId, json)
     }
 
+    public static func offerViewerImage(viewerId: UInt64, png: Data, ffi: UulanViewerFFI = UulanViewerFFI.shared) -> String? {
+        png.isEmpty ? nil : ffi.offerViewerImage(viewerId, [UInt8](png))
+    }
+
     public static func clearViewerFiles(viewerId: UInt64, ffi: UulanViewerFFI = UulanViewerFFI.shared) {
         ffi.clearViewerFiles(viewerId)
     }
@@ -783,6 +798,9 @@ public final class ViewerSession {
 
     /// P.privacyMode*: 0 off, 1 black cover, 2 displays dark (熄屏).
     public func privacy(_ mode: UInt8) { ffi.privacy(h, mode) }
+
+    /// 超级屏: displays dark, with a virtual monitor of this size (pixels, scale %) on a Windows host.
+    public func superScreen(_ width: UInt16, _ height: UInt16, scale: UInt16) { ffi.superScreen(h, width, height, scale) }
 
     /// Syncs the viewer's saved privacy-screen picture to the host right away.
     public func syncPrivacyImage() { ffi.syncPrivacyImage(h) }

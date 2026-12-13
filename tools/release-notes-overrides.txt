@@ -2,6 +2,7 @@
 # (tools/release-notes.sh). One entry per line: a commit hash (or its start), then the entry as
 # a commit subject would read. A commit listed here gets these entries instead of its subject;
 # it may get several.
+# Also where a later commit replaced one: "chore(release): …" leaves a commit out of the notes.
 
 879b6e1 docs: 更新 README
 1bf11e0 feat: Windows 系统服务：对方电脑锁屏、在登录界面或弹出 UAC 授权窗口时，也能远程看到和操作
@@ -19,3 +20,5 @@ c01c5b8 refactor: Mac 控制端改用和 Windows 共用的连接代码
 b714711 test: Mac 本机自检（uulan --selftest），不用第二台电脑就能检查被控和控制
 d08533d test: Mac 自检在较旧的 Swift 上也能编译
 a77c013 ci: Mac 版用 Xcode 27.2 构建
+064f141 chore(release): 换成 PR #17 的改法
+e51fdf6 fix(desktop): 被控 Mac 的画面缩小后，控制端的鼠标指针不再偏大（@loosheng，#17）

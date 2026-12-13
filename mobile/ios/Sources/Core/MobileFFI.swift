@@ -259,7 +259,7 @@ enum MobileBridge {
     }
 
     private static func makeViewerFFI() -> UulanViewerFFI {
-        UulanViewerFFI(
+        var ffi = UulanViewerFFI(
             connect: { json in
                 var err: UnsafeMutablePointer<CChar>?
                 guard let h = uulan_net_connect(json, &err) else {
@@ -329,6 +329,10 @@ enum MobileBridge {
                 takeString(uulan_files_list_clip(viewerId, clip))
             }
         )
+        ffi.offerViewerImage = { viewerId, png in
+            png.withUnsafeBufferPointer { takeString(uulan_viewer_offer_image(viewerId, $0.baseAddress, $0.count)) }
+        }
+        return ffi
     }
 
     // MARK: - Config & Discovery

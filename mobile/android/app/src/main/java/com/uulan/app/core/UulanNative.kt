@@ -162,6 +162,9 @@ object UulanNative {
 
     @JvmStatic external fun viewerClearFiles(viewer: Long)
 
+    /** A picture copied here (PNG): the clip JSON to announce with netClipboardFiles, null when too big. */
+    @JvmStatic external fun viewerOfferImage(viewer: Long, png: ByteArray): String?
+
     @JvmStatic external fun filesListDir(viewer: Long, path: String, hidden: Boolean): String
 
     @JvmStatic external fun filesDownload(viewer: Long, pathsJson: String): Boolean

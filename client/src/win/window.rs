@@ -17,7 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
-    WM_APP_STREAM_SIZE,
+    WM_APP_CLIP_IMAGE, WM_APP_STREAM_SIZE,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -106,6 +106,8 @@ enum FileJob {
     Announce(crate::files::ClipFiles),
     /// Copied on the host: offered on this PC's clipboard.
     Offer(crate::files::ClipFiles),
+    /// A picture copied on the host (its clip, host_clip_gen): fetched and put on the clipboard.
+    Image(u32, u64),
     Pull,
     /// 从对方下载…: the window that browses the host's files.
     Browse,
@@ -195,11 +197,17 @@ struct Ui {
     /// True when the last clipboard announcement sent to the host was a non-empty file clip.
     announced_files: Cell<bool>,
     latest_local_clip_id: Cell<u32>,
+    /// The picture synced last (see crate::wetype).
+    last_picture: RefCell<crate::wetype::LastPicture>,
     /// 4:4:4 failed to decode or show on this PC: stream 4:2:0 for the rest of this window.
     no_444: Cell<bool>,
     /// Virtual file clipboard owner for files copied on the host.
     ole_clip: super::clipfiles::OleClip,
     clip_notices: Arc<Mutex<VecDeque<String>>>,
+    /// Counts what the host copied: a picture still being fetched is dropped when it changes.
+    host_clip_gen: Cell<u64>,
+    /// A picture copied on the host, fetched: (host_clip_gen, PNG).
+    host_image: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
     bar_label: RefCell<String>,
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
@@ -470,9 +478,12 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             announced_file_seq: Cell::new(None),
             announced_files: Cell::new(false),
             latest_local_clip_id: Cell::new(0),
+            last_picture: Default::default(),
             no_444: Cell::new(false),
             ole_clip,
             clip_notices,
+            host_clip_gen: Cell::new(0),
+            host_image: Arc::new(Mutex::new(None)),
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
@@ -724,7 +735,7 @@ impl Ui {
         *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
         if let Some(mode) = self.privacy.get().reapply() {
-            input.privacy(mode); // the host turned it off with the old session
+            input.privacy(mode, self.privacy.get().screen); // the host turned it off with the old session
         }
         *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
         self.ctl.notify();
@@ -938,8 +949,10 @@ impl Ui {
                     }
                 }
                 Event::Clipboard(text) => {
-                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+                    self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
                     self.ole_clip.invalidate();
+                    self.last_picture.borrow_mut().other_copied();
                     if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
                         self.clip_seq.set(seq);
                         self.announced_file_seq.set(None);
@@ -965,12 +978,13 @@ impl Ui {
                     let (note, resend) = p.on_state(state);
                     self.privacy.set(p);
                     if let (Some(mode), Some(i)) = (resend, self.input()) {
-                        i.privacy(mode);
+                        i.privacy(mode, p.screen);
                     }
                     if let Some(n) = note {
                         self.set_notice(n);
                     }
                 }
+                Event::Notice(text) => self.set_notice(&text),
                 Event::Chroma(chroma_444) => {
                     if let Some(c) = self.conn.borrow_mut().as_mut() {
                         c.info.chroma_444 = chroma_444;
@@ -1014,7 +1028,7 @@ impl Ui {
                 post(hwnd, WM_APP_FILE_EVENTS, 0);
             });
             let dest: crate::files::DestFn = Arc::new(|p| match p {
-                crate::files::Purpose::Save => shell::downloads(None),
+                crate::files::Purpose::Save => shell::save_dir(),
                 p => crate::files::default_dest(p),
             });
             let r = FileLink::connect(addr, token, dest, ev).map_err(|e| format!("{e:#}"));
@@ -1070,6 +1084,24 @@ impl Ui {
             FileJob::Offer(clip) => {
                 self.ole_clip.offer(clip, super::clipfiles::ClipLink::Ready(link.clone()));
             }
+            FileJob::Image(clip, gen) => {
+                let (link, slot, hwnd) = (link.clone(), self.host_image.clone(), self.hwnd.0 as isize);
+                let _ = std::thread::Builder::new().name("clip-image".into()).spawn(move || {
+                    let png = link.fetch_clip(clip).recv().unwrap_or_else(|_| Err("连接已断开".into())).and_then(|paths| {
+                        let p = paths.first().ok_or("没有收到")?;
+                        let b = std::fs::read(p).map_err(|e| e.to_string());
+                        let _ = std::fs::remove_file(p);
+                        b
+                    });
+                    match png {
+                        Ok(png) => {
+                            *slot.lock().unwrap() = Some((gen, png));
+                            post(hwnd, WM_APP_CLIP_IMAGE, 0);
+                        }
+                        Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
+                    }
+                });
+            }
             FileJob::Pull => {
                 if let Some(i) = self.input() {
                     self.set_notice("正在接收对方复制的文件…");
@@ -1109,11 +1141,35 @@ impl Ui {
         if !on {
             return;
         }
-        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+        self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
         if clip.tops.is_empty() {
             self.ole_clip.withdraw();
+        } else if clip.image {
+            // A picture: fetched now and put on the clipboard as one, like a local copy.
+            self.ole_clip.withdraw();
+            self.file_job(FileJob::Image(clip.id, self.host_clip_gen.get()));
         } else {
             self.file_job(FileJob::Offer(clip));
+        }
+    }
+
+    /// WM_APP_CLIP_IMAGE: the picture copied on the host, fetched.
+    fn on_host_image(&self) {
+        let Some((gen, png)) = self.host_image.lock().unwrap().take() else { return };
+        if gen != self.host_clip_gen.get() || !self.req.borrow().settings.clipboard {
+            return;
+        }
+        self.ole_clip.invalidate();
+        match clipboard::set_image(self.hwnd, &png) {
+            Ok(seq) => {
+                self.last_picture.borrow_mut().copied(&png);
+                self.clip_seq.set(seq);
+                self.announced_file_seq.set(None);
+                self.announced_files.set(false);
+                super::log_crumb(&format!("picture copied on the host: on the clipboard ({} bytes)", png.len()));
+            }
+            Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
         }
     }
 
@@ -1247,8 +1303,49 @@ impl Ui {
         let paths = shell::clipboard_files();
         if !paths.is_empty() {
             self.clip_seq.set(seq);
-            self.announce_local_files(paths, seq);
+            self.local_files_copied(paths, seq);
         }
+    }
+
+    /// Files are on this PC's clipboard: announced, unless it is a picture that 微信输入法 made a
+    /// file (crate::wetype).
+    fn local_files_copied(&self, paths: Vec<PathBuf>, seq: u32) {
+        let picture = clipboard::look_at_files(&paths, &mut self.last_picture.borrow_mut());
+        match picture {
+            clipboard::Copied::Files => {
+                self.last_picture.borrow_mut().other_copied();
+                self.announce_local_files(paths, seq);
+            }
+            clipboard::Copied::Picture(png) => {
+                if !self.announce_local_picture(&png, seq) {
+                    self.announce_local_files(paths, seq);
+                }
+            }
+            clipboard::Copied::PutBack(png) => {
+                self.announced_file_seq.set(Some(seq)); // not looked at again when focused
+                let Some(png) = png else { return };
+                self.ole_clip.invalidate();
+                match clipboard::set_image(self.hwnd, &png) {
+                    Ok(seq) => {
+                        self.clip_seq.set(seq);
+                        super::log_crumb(&format!("微信输入法 made the picture a file: put back ({} bytes), seq={seq}", png.len()));
+                    }
+                    Err(e) => super::log_crumb(&format!("微信输入法 made the picture a file: {e}")),
+                }
+            }
+        }
+    }
+
+    /// A picture copied on this PC; false when it can't be synced.
+    fn announce_local_picture(&self, png: &[u8], seq: u32) -> bool {
+        self.last_picture.borrow_mut().copied(png);
+        let Some(clip) = self.local_shelf.offer_image(png) else { return false };
+        super::log_crumb(&format!("local clip picture: {} bytes, clip {}, seq={seq}", png.len(), clip.id));
+        self.announced_file_seq.set(Some(seq));
+        self.announced_files.set(true);
+        self.latest_local_clip_id.set(clip.id);
+        self.file_job(FileJob::Announce(clip));
+        true
     }
 
     fn on_clipboard_update(&self) {
@@ -1259,7 +1356,11 @@ impl Ui {
             return;
         }
         let seq = clipboard::sequence();
-        if seq == self.clip_seq.get() || super::clipfiles::is_our_seq(seq) {
+        if super::clipfiles::is_our_seq(seq) {
+            self.last_picture.borrow_mut().other_copied(); // files copied on the host
+            return;
+        }
+        if seq == self.clip_seq.get() {
             return; // our own write
         }
         self.clip_seq.set(seq);
@@ -1275,18 +1376,31 @@ impl Ui {
         if bidir && clipboard::has_files() {
             let paths = shell::clipboard_files();
             if !paths.is_empty() {
-                self.announce_local_files(paths, seq);
+                self.local_files_copied(paths, seq);
                 return;
             }
         }
         if let (Some(text), Some(input)) = (clipboard::get_text(self.hwnd), self.input()) {
             if !text.is_empty() {
+                self.last_picture.borrow_mut().other_copied();
                 self.announced_file_seq.set(None);
                 self.announced_files.set(false);
                 input.clipboard(&text);
                 return;
             }
         }
+        if bidir && clipboard::has_image() {
+            match clipboard::get_image(self.hwnd, crate::files::MAX_CLIP_IMAGE as usize) {
+                Ok(Some(png)) => {
+                    if self.announce_local_picture(&png, seq) {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => super::log_crumb(&format!("local clip picture not synced: {e}")),
+            }
+        }
+        self.last_picture.borrow_mut().other_copied();
         if bidir && self.announced_files.replace(false) {
             self.announced_file_seq.set(None);
             self.local_shelf.clear();
@@ -1775,7 +1889,16 @@ impl Ui {
                     let (send, note) = p.toggle(mode);
                     self.privacy.set(p);
                     self.set_notice(note);
-                    i.privacy(send);
+                    i.privacy(send, p.screen);
+                }
+            }
+            Cmd::SuperScreen(k) => {
+                if let (Some(i), Some((_, screen))) = (self.input(), crate::session::SUPER_SCREENS.get(k)) {
+                    let mut p = self.privacy.get();
+                    let (send, note) = p.super_screen(*screen);
+                    self.privacy.set(p);
+                    self.set_notice(note);
+                    i.privacy(send, p.screen);
                 }
             }
             Cmd::PickPrivacyImage => self.pick_privacy_image(),
@@ -1854,7 +1977,9 @@ impl Ui {
                     return false;
                 }
             }
-            if ext {
+            // The hook marks the right Shift as extended, which as a scancode (E0 36) is no key: a
+            // Mac host dropped it, so the right Shift did nothing there.
+            if ext && sc != SC_RSHIFT {
                 sc |= 0xE000;
             }
         }
@@ -2394,6 +2519,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ui.refresh_cursor();
                 }
             }
+            LRESULT(0)
+        }
+        WM_APP_CLIP_IMAGE => {
+            ui.on_host_image();
             LRESULT(0)
         }
         WM_APP_CLIP_NOTICE => {

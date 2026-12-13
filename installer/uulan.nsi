@@ -214,6 +214,8 @@ Section "-setup"
   ${EndIf}
 
   ${If} ${SectionIsSelected} ${SecAutostart}
+    ; One entry: not also this user's from a copy run before it was installed.
+    DeleteRegValue HKCU "${RUNKEY}" "uulan"
     WriteRegStr HKLM "${RUNKEY}" "uulan" '"$INSTDIR\uulan.exe" --background'
     WriteRegDWORD HKLM "${REGKEY}" "Autostart" 1
   ${Else}
@@ -430,6 +432,8 @@ Section "Uninstall"
   ${EndIf}
 
   DeleteRegValue HKLM "${RUNKEY}" "uulan"
+  ; A copy run before it was installed may have turned 开机启动 on for this user only.
+  DeleteRegValue HKCU "${RUNKEY}" "uulan"
   DeleteRegKey HKLM "${UNKEY}"
   DeleteRegKey HKLM "${REGKEY}"
 SectionEnd
