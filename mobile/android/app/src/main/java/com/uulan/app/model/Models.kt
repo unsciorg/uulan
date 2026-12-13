@@ -63,6 +63,16 @@ enum class Appearance(val id: String, val label: String) {
     }
 }
 
+enum class VideoTransport(val id: String, val label: String) {
+    Auto("Auto", "自动"),
+    Udp("Udp", "UDP"),
+    Tcp("Tcp", "TCP");
+
+    companion object {
+        fun fromId(id: String?): VideoTransport = entries.firstOrNull { it.id == id } ?: Auto
+    }
+}
+
 enum class TouchMode(val id: String, val label: String) {
     Trackpad("trackpad", "触控板模式"),
     Direct("direct", "屏幕直触模式");
@@ -157,6 +167,7 @@ data class StreamSettings(
     val customMbps: Int = 80,
     val codec: CodecPref = CodecPref.Auto,
     val chroma444: Boolean = false,
+    val videoTransport: VideoTransport = VideoTransport.Auto,
     val audio: Boolean = true,
     val clipboard: Boolean = true,
     val cursorInVideo: Boolean = false,
@@ -190,6 +201,7 @@ data class StreamSettings(
         put("custom_mbps", customMbps.coerceIn(2, 400))
         put("codec", codec.id)
         put("chroma_444", chroma444)
+        put("video_transport", videoTransport.id)
         put("audio", audio)
         put("clipboard", clipboard)
         put("cursor_in_video", cursorInVideo)
@@ -225,6 +237,7 @@ data class StreamSettings(
             put("audio", audio)
             put("clipboard", clipboard)
             put("chroma_444", chroma444)
+            put("video_transport", videoTransport.id)
             put("display_id", displayId)
             put("cursor_in_video", cursorInVideoOverride ?: cursorInVideo)
             put("swap_ctrl_cmd", swapCtrlCmd)
@@ -243,6 +256,7 @@ data class StreamSettings(
                 customMbps = obj.optInt("custom_mbps", 80).coerceIn(2, 400),
                 codec = CodecPref.fromId(obj.optString("codec")),
                 chroma444 = obj.optBoolean("chroma_444", false),
+                videoTransport = VideoTransport.fromId(obj.optString("video_transport")),
                 audio = obj.optBoolean("audio", true),
                 clipboard = obj.optBoolean("clipboard", true),
                 cursorInVideo = obj.optBoolean("cursor_in_video", false),

@@ -139,7 +139,7 @@ private final class SelfTest {
     }
 
     private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool,
-                        clipboard: Bool = false, chroma444: Bool = false) -> ViewerParams {
+                        clipboard: Bool = false, chroma444: Bool = false, videoTransport: String = "Auto") -> ViewerParams {
         var v = ViewerParams(host: "127.0.0.1", password: pw ?? password)
         v.port = p ?? port
         v.fps = 60
@@ -148,6 +148,7 @@ private final class SelfTest {
         v.audio = true
         v.clipboard = clipboard
         v.chroma444 = chroma444
+        v.videoTransport = videoTransport
         return v
     }
 
@@ -340,6 +341,7 @@ private final class SelfTest {
 
         // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
         runHevc444Test(host: host, hevc: hevc)
+        runTcpVideoTest(host: host, hevc: hevc)
 
         host.server.shutdown()   // flushes the telemetry log
         latency(opts.telemetryLogPath)
@@ -376,6 +378,34 @@ private final class SelfTest {
         check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444,
               "HEVC 4:4:4 硬编硬解出帧",
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
+    }
+
+    private func runTcpVideoTest(host _: MacHost, hevc: Bool) {
+        var e: ViewerSession?
+        do {
+            e = try ViewerSession.connect(params(hevc: hevc, videoTransport: "Tcp"))
+        } catch {
+            check(false, "TCP 视频会话连接", "\(error)")
+            return
+        }
+        guard let se = e else { return }
+        let i = se.info
+        check(i.videoTcp, "TCP 视频通道协商", "videoTcp=\(i.videoTcp)")
+
+        let pe = Probe(hevc: i.hevc)
+        pe.attach(se)
+        se.start()
+        defer {
+            se.close()
+            _ = wait(3) { self.hostHasSession == false }
+        }
+        let gotFrame = wait(5) { pe.read { $0.firstFrameUs != 0 } }
+        let decoded = wait(3) { pe.decoder.snapshot().decoded > 0 }
+        let snap = pe.decoder.snapshot()
+        let st = se.stats()
+        check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && st.videoTcp,
+              "TCP 视频解码出帧",
+              "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，videoTcp=\(st.videoTcp)")
     }
 
     private func runBidirFileClipTest(host: MacHost, hevc: Bool) {

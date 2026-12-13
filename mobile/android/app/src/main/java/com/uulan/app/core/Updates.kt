@@ -105,7 +105,7 @@ internal class UpdateStore(context: Context) {
         private const val KEY_SKIPPED = "skipped"
 
         /** 和 uulan_core::update::RELEASES_URL 一致。 */
-        private const val RELEASES_URL = "https://api.github.com/repos/jizizr/uulan/releases?per_page=40"
+        private const val RELEASES_URL = "https://api.github.com/repos/unsciorg/uulan/releases?per_page=40"
 
         /** 查成功后多久再查。 */
         const val INTERVAL_MS = 12L * 60 * 60 * 1000

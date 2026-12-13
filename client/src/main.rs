@@ -26,7 +26,7 @@ use uulan_core::{config, discovery, headless, net, proto, session};
 use uulan_core::files;
 
 use anyhow::{bail, Context, Result};
-use config::{CodecPref, Config, Resolution};
+use config::{CodecPref, Config, Resolution, VideoTransport};
 use session::{SessionCtl, SessionEnd, SessionRequest};
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
@@ -44,6 +44,8 @@ usage: uulan                      open the main window
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
   --codec auto|h264|hevc
+  --transport auto|udp|tcp
+                      video transport (default: auto; audio/mouse stay on UDP)
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
@@ -144,6 +146,14 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
                     c => bail!("unknown codec {c}"),
+                }
+            }
+            "--transport" => {
+                s.video_transport = match val("--transport")?.to_ascii_lowercase().as_str() {
+                    "auto" => VideoTransport::Auto,
+                    "udp" => VideoTransport::Udp,
+                    "tcp" => VideoTransport::Tcp,
+                    t => bail!("unknown transport {t}"),
                 }
             }
             "--display" => display = Some(val("--display")?.parse::<u32>()?),

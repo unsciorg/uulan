@@ -1188,7 +1188,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             chroma444: session.info.chroma444,
             fps: fps,
             rttUs: st.rttUs,
-            mbps: mbps
+            mbps: mbps,
+            videoTcp: st.videoTcp
         )
         updateStatsDisplay()
     }

@@ -1579,9 +1579,10 @@ impl Ui {
         } else {
             format!("{} fps", s.rendered)
         };
+        let transport_tag = if s.video_tcp { " TCP" } else { "" };
         *self.stats_short.borrow_mut() = format!(
-            "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
-            sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
+            "{}×{} {}{}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
+            sw, sh, codec, transport_tag, fps_tag, s.latency_avg_ms, mbps
         );
     }
 

@@ -808,6 +808,17 @@ struct SessionControlSidebar: View {
                 viewModel.applySettings(s)
             }
 
+            sidebarMenuPicker(
+                title: "视频传输",
+                valueLabel: viewModel.settings.videoTransport.label,
+                options: UulanVideoTransport.allCases.map { ($0, $0.label) },
+                selection: viewModel.settings.videoTransport
+            ) { next in
+                var s = viewModel.settings
+                s.videoTransport = next
+                viewModel.applySettings(s)
+            }
+
             let allow444 = hevc444Supported() && viewModel.settings.codec != .h264
             if allow444 {
                 Toggle("4:4:4 清晰文字", isOn: Binding(

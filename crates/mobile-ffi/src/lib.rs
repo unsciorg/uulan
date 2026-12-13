@@ -307,6 +307,7 @@ pub(crate) fn mobile_build_params_impl(
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
         "chroma_444": p.chroma_444,
+        "video_transport": p.video_transport.id(),
         "cursor_in_video": p.cursor_in_video,
         "audio": p.audio,
         "clipboard": p.clipboard,
@@ -346,6 +347,10 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let port = int("port", DEFAULT_PORT as u64) as u16;
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
     let hevc = flag("hevc");
+    let video_transport = v["video_transport"]
+        .as_str()
+        .map(config::VideoTransport::from_id)
+        .unwrap_or(config::VideoTransport::Auto);
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
@@ -356,6 +361,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         audio: flag("audio"),
         clipboard: flag("clipboard"),
         chroma_444: hevc && flag("chroma_444"),
+        video_transport,
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
         swap_ctrl_cmd: flag("swap_ctrl_cmd"),
@@ -413,6 +419,8 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "kbps": i.bitrate_kbps,
         "hevc": i.hevc,
         "chroma_444": i.chroma_444,
+        "video_transport": i.video_transport.id(),
+        "video_tcp": i.video_tcp,
         "audio": i.audio,
         "clipboard": i.clipboard,
         "file_clip": i.file_clip,
@@ -824,6 +832,14 @@ pub unsafe extern "C" fn uulan_net_stats(h: *const NetSession, frames: *mut u64,
     if !rtt_us.is_null() {
         *rtt_us = r;
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_video_tcp(h: *const NetSession) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    (&*h).stats.video_tcp_active.load(Relaxed)
 }
 
 #[no_mangle]

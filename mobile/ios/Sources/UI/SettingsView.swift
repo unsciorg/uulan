@@ -79,6 +79,12 @@ struct SettingsView: View {
                     }
                 }
 
+                Picker("视频传输", selection: settingsBinding.videoTransport) {
+                    ForEach(UulanVideoTransport.allCases) { t in
+                        Text(t.label).tag(t)
+                    }
+                }
+
                 let allow444 = hevc444Supported() && appState.connectionSettings.codec != .h264
                 if allow444 {
                     Toggle("4:4:4 清晰文字（办公/代码）", isOn: settingsBinding.chroma444)

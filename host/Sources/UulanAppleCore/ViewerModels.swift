@@ -292,13 +292,15 @@ public enum ViewerStatsFormatter {
         chroma444: Bool,
         fps: Double,
         rttUs: UInt64,
-        mbps: Double
+        mbps: Double,
+        videoTcp: Bool = false
     ) -> String {
         let codec = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444)
+        let transport = videoTcp ? " TCP" : ""
         let rttMs = Double(rttUs) / 1000.0
         let rttStr = rttMs < 1.0 && rttMs > 0 ? String(format: "%.1f", rttMs) : String(format: "%.0f", rttMs)
         let mbpsStr = mbps < 10.0 ? String(format: "%.1f", mbps) : String(format: "%.0f", mbps)
-        return String(format: "%d×%d %@ · %.0f fps · RTT %@ ms · %@ Mbit/s", width, height, codec, fps, rttStr, mbpsStr)
+        return String(format: "%d×%d %@%@ · %.0f fps · RTT %@ ms · %@ Mbit/s", width, height, codec, transport, fps, rttStr, mbpsStr)
     }
 }
 
@@ -406,6 +408,22 @@ public enum UulanCodecPref: String, CaseIterable, Codable, Identifiable, Sendabl
     }
 }
 
+public enum UulanVideoTransport: String, CaseIterable, Codable, Identifiable, Sendable {
+    case auto = "Auto"
+    case udp = "Udp"
+    case tcp = "Tcp"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .udp: return "UDP"
+        case .tcp: return "TCP"
+        }
+    }
+}
+
 public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public static let fpsChoices: [Int] = [30, 60, 90, 120, 144]
 
@@ -415,6 +433,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public var customMbps: Int = 80
     public var codec: UulanCodecPref = .auto
     public var chroma444: Bool = false
+    public var videoTransport: UulanVideoTransport = .auto
     public var audio: Bool = true
     public var clipboard: Bool = true
     public var cursorInVideo: Bool = false
@@ -463,6 +482,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
             audio: audio,
             clipboard: clipboard,
             chroma444: hevc && chroma444 && hevc444Available,
+            videoTransport: videoTransport.rawValue,
             displayId: displayId,
             cursorInVideo: cursorInVideo,
             viewport: viewport

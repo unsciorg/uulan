@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// GitHub 的发布列表（新的在前；正式版、手机版和 nightly 都在里面）。
-pub const RELEASES_URL: &str = "https://api.github.com/repos/jizizr/uulan/releases?per_page=40";
+pub const RELEASES_URL: &str = "https://api.github.com/repos/unsciorg/uulan/releases?per_page=40";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {

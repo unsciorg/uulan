@@ -152,6 +152,10 @@ final class ControlServer {
                 fileConnection(fd: fd, peerIP: peer.sin_addr.s_addr, payload: payload)
                 return
             }
+            if type == P.videoHello {
+                videoConnection(fd: fd, peerIP: peer.sin_addr.s_addr, payload: payload)
+                return
+            }
             let s = Session(fd: fd, peerIP: peer.sin_addr.s_addr, opts: opts, udp: udp,
                             telemetryLogger: telemetryLogger, server: self)
             s.run(first: (type, payload))
@@ -181,6 +185,25 @@ final class ControlServer {
         guard let handler = onFileConnection else { reply(2); return }
         log("file connection from \(ipString(peerIP))")
         handler(fd, token)
+    }
+
+    private func videoConnection(fd: Int32, peerIP: UInt32, payload: [UInt8]) {
+        var r = Reader(payload)
+        let token = r.u32()
+        lock.lock()
+        let s = current
+        lock.unlock()
+        guard let s, let token, s.token == token, s.peerIP == peerIP, s.isLive else {
+            log("TCP video connection from \(ipString(peerIP)) refused: no such session")
+            var w = Writer(capacity: 6)
+            w.u32(2); w.u8(P.videoHello); w.u8(1)
+            _ = w.bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, w.bytes.count, 0) }
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+            return
+        }
+        log("TCP video connection from \(ipString(peerIP))")
+        s.attachTcpVideo(fd: fd)
     }
 
     /// Called by a session once its password checked out: it becomes the active one.
@@ -255,6 +278,7 @@ final class Session {
     private var started = false
     private var capture: ScreenCapture?
     private var encoder: VideoEncoder?
+    private var tcpVideo: TcpVideoSender?
     private var input: InputInjector?
     private var cursor: CursorMonitor?
     private var clipboard: ClipboardSync?
@@ -562,8 +586,12 @@ final class Session {
         udp.beginSession(token: token, peerIP: peerIP, telemetryEnabled: telemetryEnabled)
         let udp = self.udp
         let sessionToken = self.token
-        let output: VideoEncoder.Output = { data, key, cap, encDone, fid in
-            udp.sendFrame(data, key: key, captureUs: cap, encodeDoneUs: encDone, frameId: fid, token: sessionToken)
+        let output: VideoEncoder.Output = { [weak self] data, key, cap, encDone, fid in
+            if let tv = self?.currentTcpVideo() {
+                tv.sendFrame(data, key: key, captureUs: cap, encodeDoneUs: encDone, frameId: fid)
+            } else {
+                udp.sendFrame(data, key: key, captureUs: cap, encodeDoneUs: encDone, frameId: fid, token: sessionToken)
+            }
         }
         self.encoderOutput = output
         let enc = try VideoEncoder(
@@ -572,7 +600,12 @@ final class Session {
         )
         let actual444 = enc.chroma444
         self.sessionChroma444 = actual444
-        enc.sendBacklogUs = { [udp] in udp.videoBacklogUs() }
+        enc.sendBacklogUs = { [weak self, udp] in
+            if let tv = self?.currentTcpVideo() {
+                return tv.videoBacklogUs()
+            }
+            return udp.videoBacklogUs()
+        }
         encoderSink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: opts.scrollScale)
         udp.onMouseMove = { x, y in inj.mouseMove(x: x, y: y) }
@@ -716,6 +749,51 @@ final class Session {
         timer.resume()
     }
 
+    fileprivate func attachTcpVideo(fd: Int32) {
+        let sender = TcpVideoSender(
+            fd: fd,
+            onReady: { [weak self] in
+                guard let self else { return }
+                log("TCP video channel ready")
+                self.metricsQueue.async { [weak self] in
+                    guard let self, let ctrl = self.adaptive else { return }
+                    self.stateLock.lock()
+                    let cap = self.capture, enc = self.encoder
+                    self.stateLock.unlock()
+                    if let cap, let enc, let change = ctrl.clampForTcp(capKbps: P.tcpVideoStartKbps) {
+                        self.applyRateChange(change, cap: cap, enc: enc)
+                    }
+                }
+                self.triggerKeyframe()
+            },
+            onNeedKeyframe: { [weak self] in
+                self?.triggerKeyframe()
+            }
+        )
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            sender.close()
+            return
+        }
+        let old = tcpVideo
+        tcpVideo = sender
+        stateLock.unlock()
+        old?.close()
+        if !sender.start() {
+            stateLock.lock()
+            if tcpVideo === sender { tcpVideo = nil }
+            stateLock.unlock()
+        }
+    }
+
+    private func currentTcpVideo() -> TcpVideoSender? {
+        stateLock.lock()
+        let tv = tcpVideo
+        stateLock.unlock()
+        return (tv != nil && !tv!.isClosed) ? tv : nil
+    }
+
     private func triggerKeyframe() {
         stateLock.lock()
         let enc = encoder
@@ -788,7 +866,7 @@ final class Session {
     private static let clientSilenceLimitUs: UInt64 = 20_000_000
 
     private func onMetricsTick() {
-        if let silent = udp.clientSilenceUs(token: token), silent > Self.clientSilenceLimitUs {
+        if currentTcpVideo() == nil, let silent = udp.clientSilenceUs(token: token), silent > Self.clientSilenceLimitUs {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.stop(reason: "nothing from the client for \(silent / 1_000_000) s",
                            hostError: (ViewerReason.clientSilent(seconds: silent / 1_000_000), retry: true))
@@ -803,6 +881,14 @@ final class Session {
         let c = cap.takeIntervalStats()
         let e = enc.takeIntervalStats()
         let u = udp.takeIntervalStats()
+        let tv = currentTcpVideo()
+        let tvs = tv?.takeIntervalStats()
+        let useTcpVideo = tvs != nil
+        let txSendQueue = tvs?.sendQueue ?? u.sendQueue
+        let txCapToTx = tvs?.capToTx ?? u.capToTx
+        let txBytes = (tvs?.bytes ?? 0) + u.bytes
+        let txErrors = (tvs?.sendErrors ?? 0) + u.sendErrors
+        let txTcpDrops = tvs?.dropped ?? 0
 
         telemetryLock.lock()
         let deltas = pendingTelemetryDeltas
@@ -826,15 +912,17 @@ final class Session {
             "enc_superseded": e.superseded,
             "enc_dropped": e.dropped,
             "keyframes": e.keyframes,
-            "send_queue_avg_us": u.sendQueue.avgUs,
-            "send_queue_p95_us": u.sendQueue.p95Us,
+            "send_queue_avg_us": txSendQueue.avgUs,
+            "send_queue_p95_us": txSendQueue.p95Us,
             "tx_pace_avg_us": u.txPace.avgUs,
             "tx_pace_p95_us": u.txPace.p95Us,
-            "cap_to_tx_avg_us": u.capToTx.avgUs,
-            "cap_to_tx_p95_us": u.capToTx.p95Us,
-            "send_kbps": Double(u.bytes) * 8.0 * 2.0 / 1000.0,
+            "cap_to_tx_avg_us": txCapToTx.avgUs,
+            "cap_to_tx_p95_us": txCapToTx.p95Us,
+            "send_kbps": Double(txBytes) * 8.0 * 2.0 / 1000.0,
             "retransmits": u.retransmits,
-            "send_errors": u.sendErrors,
+            "tcp_video": useTcpVideo,
+            "tcp_drops": txTcpDrops,
+            "send_errors": txErrors,
             "pace_mbps": pace.mbps,
         ]
         var event: [String: Any] = [
@@ -866,7 +954,7 @@ final class Session {
                 decQMax = max(decQMax, item.raw.decodeQueueMax)
             }
             let netTransitEstAvgUs: Int64 = (raw.clockValid && raw.capToRxAvgUs > 0)
-                ? max(0, Int64(raw.capToRxAvgUs) - Int64(u.capToTx.avgUs)) : 0
+                ? max(0, Int64(raw.capToRxAvgUs) - Int64(txCapToTx.avgUs)) : 0
             let lossPct = dPktsExpected > 0 ? (Double(dPktsMissingOrig) * 100.0 / Double(dPktsExpected)) : 0.0
             event["client"] = [
                 "seq": raw.seq,
@@ -914,8 +1002,10 @@ final class Session {
         oneSecAccum.encQueueP95Us = max(oneSecAccum.encQueueP95Us, e.encQueue.p95Us)
         oneSecEncSumUs &+= e.encode.sumUs
         oneSecAccum.encodeP95Us = max(oneSecAccum.encodeP95Us, e.encode.p95Us)
-        oneSecAccum.sendQueueP95Us = max(oneSecAccum.sendQueueP95Us, u.sendQueue.p95Us)
-        oneSecAccum.sendErrors += u.sendErrors
+        oneSecAccum.sendQueueP95Us = max(oneSecAccum.sendQueueP95Us, txSendQueue.p95Us)
+        oneSecAccum.sendErrors += txErrors
+        oneSecAccum.tcpVideo = oneSecAccum.tcpVideo || useTcpVideo
+        oneSecAccum.tcpDrops += txTcpDrops
         oneSecClientReports += deltas.count
         for item in deltas {
             let raw = item.raw
@@ -946,9 +1036,9 @@ final class Session {
         fiveSecEncMax = max(fiveSecEncMax, e.encode.maxUs)
         fiveSecPipeSum &+= e.pipeline.sumUs
         fiveSecPipeMax = max(fiveSecPipeMax, e.pipeline.maxUs)
-        fiveSecUdpBytes += u.bytes
-        fiveSecUdpRetrans += u.retransmits
-        fiveSecUdpErrors += u.sendErrors
+        fiveSecUdpBytes += txBytes
+        fiveSecUdpRetrans += u.retransmits + txTcpDrops
+        fiveSecUdpErrors += txErrors
         if let d = latestDelta {
             fiveSecHasClient = true
             fiveSecClientE2eP95 = max(fiveSecClientE2eP95, d.raw.e2eP95Us)
@@ -1149,7 +1239,12 @@ final class Session {
                  hostError: (ViewerReason.forError(error, when: "推流中途"), retry: true))
             return
         }
-        enc.sendBacklogUs = { [udp] in udp.videoBacklogUs() }
+        enc.sendBacklogUs = { [weak self, udp] in
+            if let tv = self?.currentTcpVideo() {
+                return tv.videoBacklogUs()
+            }
+            return udp.videoBacklogUs()
+        }
         if sessionChroma444 && !enc.chroma444 {
             // VideoToolbox refused 4:4:4 at this size: the stream is 4:2:0 from here on (capture
             // stays 444v, the encoder converts it).
@@ -1540,11 +1635,11 @@ final class Session {
         if stopped { stateLock.unlock(); return }
         stopped = true
         let wasStarted = started
-        let cap = capture, enc = encoder, inj = input, cm = cursor, cb = clipboard, mt = metricsTimer, aw = awdl
+        let cap = capture, enc = encoder, tv = tcpVideo, inj = input, cm = cursor, cb = clipboard, mt = metricsTimer, aw = awdl
         let ka = awake
         let virtualScreen = holdsVirtualScreen
         let obs = lockObservers
-        capture = nil; encoder = nil; input = nil; cursor = nil; clipboard = nil; metricsTimer = nil; awdl = nil
+        capture = nil; encoder = nil; tcpVideo = nil; input = nil; cursor = nil; clipboard = nil; metricsTimer = nil; awdl = nil
         awake = nil
         holdsVirtualScreen = false
         lockObservers = []
@@ -1562,6 +1657,7 @@ final class Session {
         }
         cap?.stop()
         enc?.invalidate()
+        tv?.close()
         inj?.releaseAll()
         udp.endSession(token: token)
         if let (text, retry) = hostError, wasStarted {

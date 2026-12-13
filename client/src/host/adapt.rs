@@ -16,10 +16,8 @@ use std::time::{Duration, Instant};
 pub const START_KBPS: u32 = 100_000;
 const FLOOR_KBPS: u32 = 5_000;
 const BASE_WINDOW: Duration = Duration::from_secs(20);
-/// Queueing delay (µs) above the base RTT that means congestion, unless the base itself is larger.
-const QUEUE_CONGESTED_US: u32 = 10_000;
-/// On a LAN a smallest RTT this large is always a queue.
-const RTT_CONGESTED_US: u32 = 25_000;
+/// Queueing delay (µs) above the base RTT that means congestion (floor; scales with base/2 for WAN).
+const QUEUE_CONGESTED_US: u32 = 15_000;
 const QUEUE_CLEAN_US: u32 = 4_000;
 const LOSS_CONGESTED: f64 = 0.30;
 const CUT_HOLD: Duration = Duration::from_secs(1);
@@ -79,8 +77,24 @@ impl RateControl {
         self.target
     }
 
-    /// `sent_bytes`: video bytes sent so far (cumulative). Returns the new target and why.
-    pub fn on_report(&mut self, r: Report, sent_bytes: u64, now: Instant) -> Option<(u32, String)> {
+    /// Caps the target bitrate when switching video to TCP so WAN links start gently (e.g. 30 Mbps)
+    /// and ramp up cleanly from there.
+    pub fn clamp_for_tcp(&mut self, cap_kbps: u32, now: Instant) -> Option<u32> {
+        let cap = cap_kbps.clamp(FLOOR_KBPS.min(self.ceiling), self.ceiling);
+        if self.target <= cap {
+            return None;
+        }
+        self.target = cap;
+        self.clean = 0;
+        self.lossy = 0;
+        self.hold_until = now + CUT_HOLD;
+        Some(cap)
+    }
+
+    /// `sent_bytes`: video bytes sent so far (cumulative, UDP + TCP).
+    /// `tcp_congested`: true if the TCP video sender experienced queue drops or heavy write stalls.
+    /// Returns the new target and why.
+    pub fn on_report(&mut self, r: Report, sent_bytes: u64, tcp_congested: bool, now: Instant) -> Option<(u32, String)> {
         let Some(prev) = self.prev.replace(r) else {
             self.sent = (now, sent_bytes);
             return None;
@@ -106,17 +120,20 @@ impl RateControl {
         let queue = rtt.saturating_sub(base);
         let why = || {
             format!(
-                "rtt min {:.1} ms (base {:.1}), loss {:.1} %, using {:.0} Mbit/s",
+                "rtt min {:.1} ms (base {:.1}), loss {:.1} %, tcp_cong={}, using {:.0} Mbit/s",
                 rtt as f64 / 1000.0,
                 base as f64 / 1000.0,
                 loss * 100.0,
+                tcp_congested,
                 used_kbps as f64 / 1000.0
             )
         };
 
-        let delay_bad = rtt > 0 && (queue > QUEUE_CONGESTED_US.max(base) || rtt > RTT_CONGESTED_US);
+        // Relative queueing delay works on both 1 ms LANs and ~50 ms cross-ISP links without
+        // falsely treating a 50 ms baseline RTT as permanent congestion.
+        let delay_bad = rtt > 0 && base > 0 && queue > QUEUE_CONGESTED_US.max(base / 2);
         self.lossy = if loss > LOSS_CONGESTED { self.lossy + 1 } else { 0 };
-        if delay_bad || self.lossy >= 2 {
+        if delay_bad || self.lossy >= 2 || tcp_congested {
             self.clean = 0;
             if now < self.hold_until {
                 return None;
@@ -131,7 +148,8 @@ impl RateControl {
             self.hold_until = now + CUT_HOLD;
             return Some((new, why()));
         }
-        if rtt == 0 || queue >= QUEUE_CLEAN_US || self.lossy > 0 {
+        let clean_limit = QUEUE_CLEAN_US.max(base / 4);
+        if rtt == 0 || queue >= clean_limit || self.lossy > 0 {
             self.clean = 0;
             return None;
         }
@@ -174,13 +192,16 @@ mod tests {
         }
         /// One 500 ms report; `use_frac`: share of the target the stream used; returns the change.
         fn step(&mut self, rtt_min: u32, loss: f64, use_frac: f64) -> Option<u32> {
+            self.step_tcp(rtt_min, loss, use_frac, false)
+        }
+        fn step_tcp(&mut self, rtt_min: u32, loss: f64, use_frac: f64, tcp_congested: bool) -> Option<u32> {
             self.t += Duration::from_millis(500);
             self.seq += 1;
             self.bytes += (self.rc.target() as f64 * use_frac * 1000.0 / 8.0 * 0.5) as u64;
             self.exp += 1000;
             self.miss += (1000.0 * loss) as u32;
             let r = Report { seq: self.seq, rtt_min_us: rtt_min, rtt_p95_us: 90_000, expected: self.exp, missing: self.miss, drops: 0 };
-            self.rc.on_report(r, self.bytes, self.t).map(|x| x.0)
+            self.rc.on_report(r, self.bytes, tcp_congested, self.t).map(|x| x.0)
         }
     }
 
@@ -259,5 +280,26 @@ mod tests {
             s.step(60_000, 0.5, 1.0);
         }
         assert_eq!(s.rc.target(), FLOOR_KBPS);
+    }
+
+    #[test]
+    fn wan_50ms_rtt_does_not_falsely_cut_and_tcp_starts_at_30mbps() {
+        let t = Instant::now();
+        let mut s = Sim { rc: RateControl::new(100_000, 100_000, t), t, seq: 0, bytes: 0, exp: 0, miss: 0 };
+        assert_eq!(s.rc.clamp_for_tcp(30_000, s.t), Some(30_000));
+        assert_eq!(s.rc.target(), 30_000);
+        // Stable ~50 ms WAN RTT (jitter 48..55 ms) must not cut bitrate, and should ramp up.
+        for rtt in [50_000, 52_000, 49_000, 53_000, 50_000, 51_000, 50_000, 50_000] {
+            let res = s.step(rtt, 0.0, 0.9);
+            assert!(res.map_or(true, |k| k >= 30_000));
+        }
+        assert!(s.rc.target() > 30_000);
+        // Real standing queue (+35 ms over 49 ms base -> 84 ms) cuts bitrate.
+        let before = s.rc.target();
+        assert_eq!(s.step(84_000, 0.0, 0.9), Some((before as u64 * 8 / 10) as u32));
+        // TCP congestion signal cuts bitrate after hold expires.
+        s.t += Duration::from_secs(2);
+        let before2 = s.rc.target();
+        assert_eq!(s.step_tcp(50_000, 0.0, 0.9, true), Some((before2 as u64 * 8 / 10) as u32));
     }
 }

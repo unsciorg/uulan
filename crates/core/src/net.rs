@@ -1,5 +1,6 @@
 //! Cross-platform networking: TCP control, UDP video reassembly + NACK, clock sync, input sending.
 
+use crate::config::VideoTransport;
 use crate::proto::*;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -29,6 +30,7 @@ pub struct Params {
     pub bitrate_kbps: u32,
     pub hevc: bool,
     pub chroma_444: bool,
+    pub video_transport: VideoTransport,
     pub cursor_in_video: bool,
     pub audio: bool,
     pub clipboard: bool,
@@ -56,6 +58,11 @@ pub struct SessionInfo {
     pub bitrate_kbps: u32,
     pub hevc: bool,
     pub chroma_444: bool,
+    /// Requested video transport mode (Auto / Udp / Tcp).
+    pub video_transport: VideoTransport,
+    /// True if TCP video was active at connect time (in Auto mode, check `Stats::video_tcp_active`
+    /// for live status after an in-session hot-switch).
+    pub video_tcp: bool,
     pub audio: bool,
     pub clipboard: bool,
     /// Files can be copied and pasted between the two computers (F_FILE_CLIP).
@@ -212,17 +219,21 @@ impl AudioQueue {
     }
 }
 
-/// Closes a connection on drop: stops the UDP thread and shuts the TCP socket so the
+/// Closes a connection on drop: stops the UDP/TCP video threads and shuts the TCP sockets so the
 /// host ends the session immediately.
 pub struct Closer {
     stop: Arc<AtomicBool>,
     tcp: TcpStream,
+    video_tcp: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Drop for Closer {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+        if let Some(v) = self.video_tcp.lock().unwrap().as_ref() {
+            let _ = v.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -299,6 +310,8 @@ pub struct Stats {
     pub flag_tearing: AtomicBool,
     /// Set true once renderer + decoder (or headless consumer) are ready to receive video.
     pub video_ready: AtomicBool,
+    /// True while video frames are arriving over the dedicated TCP video connection.
+    pub video_tcp_active: AtomicBool,
     /// Announced stream size change: w << 48 | h << 32 | first frame id (0 = none pending).
     pub pending_size: AtomicU64,
 
@@ -343,6 +356,7 @@ pub struct StatsSnapshot {
     pub target_fps: u32,
     #[allow(dead_code)]
     pub target_kbps: u32,
+    pub video_tcp: bool,
 }
 
 impl Stats {
@@ -479,6 +493,7 @@ impl Stats {
             rtt_ms: self.rtt_us.load(Relaxed) as f64 / 1000.0,
             target_fps: self.target_fps.load(Relaxed),
             target_kbps: self.target_kbps.load(Relaxed),
+            video_tcp: self.video_tcp_active.load(Relaxed),
         }
     }
 }
@@ -956,6 +971,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             bitrate_kbps: r.u32()?,
             hevc: r.u8()? == 1,
             chroma_444: false,
+            video_transport: p.video_transport,
+            video_tcp: false,
             audio: false,
             clipboard: false,
             file_clip: false,
@@ -985,7 +1002,22 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             Some(info)
         })
     };
-    let info = parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
+    let mut info = parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
+
+    let initial_video_tcp = if p.video_transport == VideoTransport::Tcp {
+        match connect_video_tcp(addr, info.token) {
+            Ok(s) => {
+                info.video_tcp = true;
+                Some(s)
+            }
+            Err(e) => {
+                crumb(&format!("TCP video unavailable ({e:#}), falling back to UDP"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
@@ -1004,9 +1036,17 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let stats = Arc::new(Stats::default());
     stats.target_fps.store(info.fps.max(1), Relaxed);
     stats.target_kbps.store(info.bitrate_kbps, Relaxed);
+    stats.video_tcp_active.store(info.video_tcp, Relaxed);
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
+    let closer_video_tcp = Arc::new(Mutex::new(
+        initial_video_tcp.as_ref().and_then(|s| s.try_clone().ok()),
+    ));
+    let closer = Closer {
+        stop: stop.clone(),
+        tcp: tcp.try_clone()?,
+        video_tcp: closer_video_tcp.clone(),
+    };
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
     {
         let mut w = tcp.try_clone()?;
@@ -1049,11 +1089,14 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     for ev in early_events {
         let _ = ev_tx.send(ev);
     }
+    let control_tcp_for_video = tcp.try_clone()?;
 
     {
         let mut tcp = tcp;
         let stop = stop.clone();
         let stats = stats.clone();
+        let ev_tx = ev_tx.clone();
+        let closer_video_tcp = closer_video_tcp.clone();
         std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             raise_thread_priority();
@@ -1095,12 +1138,61 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             if stop.swap(true, Relaxed) {
                 return;
             }
+            if let Some(v) = closer_video_tcp.lock().unwrap().as_ref() {
+                let _ = v.shutdown(std::net::Shutdown::Both);
+            }
             let _ = ev_tx.send(Event::Disconnected(reason));
         })?;
     }
 
-    let (rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop);
-    let frame_sink = rx.sink_slot.clone();
+    let (frame_tx, frame_rx) = channel();
+    let frame_sink = FrameSinkSlot::default();
+    let frame_out = Arc::new(Mutex::new(FrameOutput {
+        tx: frame_tx,
+        sink_slot: frame_sink.clone(),
+        sink: None,
+    }));
+    let clock = Arc::new(ClockSync::default());
+    let last_delivered = Arc::new(AtomicU32::new(0));
+
+    if let Some(video_sock) = initial_video_tcp {
+        let tcp_rx = TcpVideoRx {
+            sock: video_sock,
+            frame_out: frame_out.clone(),
+            stats: stats.clone(),
+            clock: clock.clone(),
+            last_delivered: last_delivered.clone(),
+            stop: stop.clone(),
+            control_tcp: control_tcp_for_video.try_clone()?,
+            ev_tx: ev_tx.clone(),
+            activate_on_keyframe: false,
+        };
+        std::thread::Builder::new().name("tcp-video-rx".into()).spawn(move || tcp_rx.run())?;
+    }
+
+    let auto_ctx = (p.video_transport == VideoTransport::Auto).then(|| AutoSwitchCtx {
+        control_addr: addr,
+        token: info.token,
+        frame_out: frame_out.clone(),
+        clock: clock.clone(),
+        last_delivered: last_delivered.clone(),
+        closer_video_tcp,
+        control_tcp: control_tcp_for_video,
+        ev_tx,
+    });
+    let rx = UdpRx::new_shared(
+        udp,
+        host_udp,
+        info.token,
+        info.telemetry,
+        input.clone(),
+        audio.clone(),
+        stop,
+        frame_out,
+        clock,
+        last_delivered,
+        auto_ctx,
+    );
     std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
 
     Ok(Client { info, input, stats, audio, frames: frame_rx, frame_sink, events: ev_rx, closer })
@@ -1144,6 +1236,238 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
     };
     let _ = tcp.set_read_timeout(None);
     res
+}
+
+/// Connects a dedicated TCP video socket to the host's control port and completes VIDEO_HELLO.
+fn connect_video_tcp(addr: SocketAddr, token: u32) -> Result<TcpStream> {
+    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    sock.set_nodelay(true)?;
+    let sr = socket2::SockRef::from(&sock);
+    for mb in [4, 2, 1] {
+        if sr.set_recv_buffer_size(mb << 20).is_ok() {
+            break;
+        }
+    }
+    sock.set_write_timeout(Some(Duration::from_secs(3)))?;
+    write_msg(&mut sock, VIDEO_HELLO, &token.to_le_bytes())?;
+    sock.set_write_timeout(None)?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (ty, body) = read_msg(&mut sock)?;
+    sock.set_read_timeout(None)?;
+    if ty != VIDEO_HELLO {
+        bail!("unexpected VIDEO_HELLO reply type {ty:#x}");
+    }
+    match body.first().copied() {
+        Some(0) => Ok(sock),
+        Some(s) => bail!("host rejected VIDEO_HELLO (status {s})"),
+        None => bail!("short VIDEO_HELLO reply"),
+    }
+}
+
+struct FrameOutput {
+    tx: Sender<Frame>,
+    sink_slot: FrameSinkSlot,
+    sink: Option<FrameSink>,
+}
+
+impl FrameOutput {
+    fn send(&mut self, f: Frame) {
+        if self.sink.is_none() {
+            self.sink = self.sink_slot.take();
+        }
+        match &mut self.sink {
+            Some(sink) => sink(f),
+            None => {
+                let _ = self.tx.send(f);
+            }
+        }
+    }
+}
+
+struct AutoSwitchCtx {
+    control_addr: SocketAddr,
+    token: u32,
+    frame_out: Arc<Mutex<FrameOutput>>,
+    clock: Arc<ClockSync>,
+    last_delivered: Arc<AtomicU32>,
+    closer_video_tcp: Arc<Mutex<Option<TcpStream>>>,
+    control_tcp: TcpStream,
+    ev_tx: Sender<Event>,
+}
+
+/// Detects sustained cross-ISP UDP QoS / UDP blocking on 500 ms telemetry boundaries so `Auto`
+/// mode can hot-switch video to TCP without false-triggering on brief Wi-Fi AWDL stalls.
+#[derive(Default)]
+struct AutoTcpDetector {
+    bad_windows: u32,
+    severe_windows: u32,
+    prev_exp: u32,
+    prev_miss: u32,
+    prev_drops: u32,
+    prev_kf: u32,
+    initialized: bool,
+}
+
+impl AutoTcpDetector {
+    fn check_startup(hello_sent: bool, first_hello_us: u64, first_video_us: u64, now_us: u64) -> Option<&'static str> {
+        if hello_sent && first_video_us == 0 && first_hello_us != 0 && now_us.saturating_sub(first_hello_us) >= 2_000_000 {
+            Some("no UDP video packets for 2 s")
+        } else {
+            None
+        }
+    }
+
+    fn on_window(&mut self, exp: u32, miss: u32, drops: u32, kf: u32) -> Option<&'static str> {
+        if !self.initialized {
+            self.initialized = true;
+            self.prev_exp = exp;
+            self.prev_miss = miss;
+            self.prev_drops = drops;
+            self.prev_kf = kf;
+            return None;
+        }
+        let d_exp = exp.wrapping_sub(self.prev_exp);
+        let d_miss = miss.wrapping_sub(self.prev_miss).min(d_exp);
+        let d_drops = drops.wrapping_sub(self.prev_drops);
+        let d_kf = kf.wrapping_sub(self.prev_kf);
+        self.prev_exp = exp;
+        self.prev_miss = miss;
+        self.prev_drops = drops;
+        self.prev_kf = kf;
+
+        if d_exp < 80 {
+            return None;
+        }
+        let loss = d_miss as f64 / d_exp as f64;
+        if loss > 0.25 {
+            self.severe_windows += 1;
+            self.bad_windows += 1;
+        } else if loss > 0.10 && (d_drops > 0 || d_kf > 0) {
+            self.severe_windows = 0;
+            self.bad_windows += 1;
+        } else {
+            self.severe_windows = 0;
+            self.bad_windows = self.bad_windows.saturating_sub(1);
+        }
+        if self.severe_windows >= 4 {
+            Some("sustained severe UDP loss (>25% for 2 s)")
+        } else if self.bad_windows >= 6 {
+            Some("sustained UDP loss with frame drops (>10% for 3 s)")
+        } else {
+            None
+        }
+    }
+}
+
+struct TcpVideoRx {
+    sock: TcpStream,
+    frame_out: Arc<Mutex<FrameOutput>>,
+    stats: Arc<Stats>,
+    clock: Arc<ClockSync>,
+    last_delivered: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    control_tcp: TcpStream,
+    ev_tx: Sender<Event>,
+    /// True during an Auto hot-switch: wait for the first TCP keyframe before flipping
+    /// `stats.video_tcp_active` so UDP frames keep playing cleanly during the handoff.
+    activate_on_keyframe: bool,
+}
+
+impl TcpVideoRx {
+    fn run(mut self) {
+        raise_thread_priority();
+        while !self.stats.video_ready.load(Relaxed) {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Err(e) = write_msg(&mut self.sock, VIDEO_READY, &[]) {
+            self.on_disconnect(crate::session::connection_broke(&e));
+            return;
+        }
+        let mut got_key = false;
+        let mut len_buf = [0u8; 4];
+        let mut hdr = [0u8; TCP_VIDEO_FRAME_HEADER];
+        loop {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            if let Err(e) = self.sock.read_exact(&mut len_buf) {
+                self.on_disconnect(crate::session::connection_broke(&e));
+                return;
+            }
+            let first_pkt_us = now_us();
+            let len = u32::from_le_bytes(len_buf) as usize;
+            if len < TCP_VIDEO_FRAME_HEADER || len > MAX_VIDEO_FRAME {
+                self.on_disconnect(format!("视频数据异常（长度 {len}）"));
+                return;
+            }
+            if let Err(e) = self.sock.read_exact(&mut hdr) {
+                self.on_disconnect(crate::session::connection_broke(&e));
+                return;
+            }
+            let ty = hdr[0];
+            let flags = hdr[1];
+            let fid = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+            let cap = u64::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13]]);
+            let payload_len = len - TCP_VIDEO_FRAME_HEADER;
+            let mut data = vec![0u8; payload_len];
+            if let Err(e) = self.sock.read_exact(&mut data) {
+                self.on_disconnect(crate::session::connection_broke(&e));
+                return;
+            }
+            if ty != VIDEO_FRAME {
+                continue;
+            }
+            let assembled_us = now_us();
+            let key = flags & 1 != 0;
+            self.stats.bytes.fetch_add(payload_len as u64, Relaxed);
+            if !got_key {
+                if !key {
+                    continue;
+                }
+                got_key = true;
+            }
+            let capture_us = self.clock.host_to_local(cap);
+            self.stats.record_reasm(assembled_us.saturating_sub(first_pkt_us));
+            if let Some(c) = capture_us {
+                if first_pkt_us >= c {
+                    self.stats.record_cap_to_rx(first_pkt_us - c);
+                }
+                if assembled_us > c {
+                    self.stats.net_sum.fetch_add(assembled_us - c, Relaxed);
+                    self.stats.net_n.fetch_add(1, Relaxed);
+                }
+            }
+            self.stats.record_frame_rx();
+            self.last_delivered.store(fid, Relaxed);
+            let f = Frame {
+                id: fid,
+                key,
+                data,
+                capture_us,
+                first_pkt_us,
+                assembled_us,
+                had_nack: false,
+            };
+            let mut out = self.frame_out.lock().unwrap();
+            if self.activate_on_keyframe {
+                self.activate_on_keyframe = false;
+                self.stats.video_tcp_active.store(true, Relaxed);
+                crumb(&format!("auto video transport switched to TCP at keyframe {fid}"));
+            }
+            out.send(f);
+        }
+    }
+
+    fn on_disconnect(&self, reason: String) {
+        if self.stop.swap(true, Relaxed) {
+            return;
+        }
+        let _ = self.control_tcp.shutdown(std::net::Shutdown::Both);
+        let _ = self.ev_tx.send(Event::Disconnected(reason));
+    }
 }
 
 fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
@@ -1296,12 +1620,14 @@ struct UdpRx {
     waiting_key: bool,
     first_video_us: u64,
     first_activity_us: u64,
+    first_hello_us: u64,
     hello_sent: bool,
     last_hello: u64,
     last_ping: u64,
     last_telemetry: u64,
+    last_auto_check: u64,
     last_tick: u64,
-    last_delivered: u32,
+    last_delivered: Arc<AtomicU32>,
     /// Smallest-recent RTT for the NACK timers (one late pong must not stretch them).
     rtt_us: u64,
     /// Link-alive clock: follows the wall clock while packets keep arriving, but a silence adds
@@ -1313,15 +1639,15 @@ struct UdpRx {
     /// NACK -> repair delay (link-alive µs), following its recent peak: after a stall the AP
     /// sends its backlog first, so repairs take several RTTs and retrying sooner duplicates them.
     repair_us: u64,
-    tx: Sender<Frame>,
+    frame_out: Arc<Mutex<FrameOutput>>,
     sink_slot: FrameSinkSlot,
-    /// Taken from `sink_slot`: complete frames go here instead of to `tx`.
-    sink: Option<FrameSink>,
     input: Arc<InputSender>,
     stats: Arc<Stats>,
     clock: Arc<ClockSync>,
     audio: Arc<AudioQueue>,
     stop: Arc<AtomicBool>,
+    auto_ctx: Option<AutoSwitchCtx>,
+    auto_detector: AutoTcpDetector,
     /// Debug: drop this fraction of incoming video packets (UULAN_DROP=percent).
     drop_rate: f64,
     rng: u64,
@@ -1330,8 +1656,7 @@ struct UdpRx {
 const ALIVE_GAP_US: u64 = 2000;
 
 impl UdpRx {
-    /// The receive side of a session (`run` it on a thread of its own) and where its frames go
-    /// unless a FrameSink is set.
+    #[cfg(test)]
     fn new(
         sock: UdpSocket,
         host: SocketAddr,
@@ -1342,7 +1667,44 @@ impl UdpRx {
         stop: Arc<AtomicBool>,
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
-        let rx = UdpRx {
+        let sink_slot = FrameSinkSlot::default();
+        let frame_out = Arc::new(Mutex::new(FrameOutput {
+            tx,
+            sink_slot: sink_slot.clone(),
+            sink: None,
+        }));
+        let rx = Self::new_shared(
+            sock,
+            host,
+            token,
+            telemetry_enabled,
+            input,
+            audio,
+            stop,
+            frame_out,
+            Arc::new(ClockSync::default()),
+            Arc::new(AtomicU32::new(0)),
+            None,
+        );
+        (rx, frames)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_shared(
+        sock: UdpSocket,
+        host: SocketAddr,
+        token: u32,
+        telemetry_enabled: bool,
+        input: Arc<InputSender>,
+        audio: Arc<AudioQueue>,
+        stop: Arc<AtomicBool>,
+        frame_out: Arc<Mutex<FrameOutput>>,
+        clock: Arc<ClockSync>,
+        last_delivered: Arc<AtomicU32>,
+        auto_ctx: Option<AutoSwitchCtx>,
+    ) -> Self {
+        let sink_slot = frame_out.lock().unwrap().sink_slot.clone();
+        UdpRx {
             sock,
             host,
             token,
@@ -1356,28 +1718,30 @@ impl UdpRx {
             waiting_key: false,
             first_video_us: 0,
             first_activity_us: 0,
+            first_hello_us: 0,
             hello_sent: false,
             last_hello: 0,
             last_ping: 0,
             last_telemetry: 0,
+            last_auto_check: 0,
             last_tick: 0,
             rtt_us: 0,
             last_rx_us: 0,
             alive_at_rx: 0,
             repair_us: 0,
-            last_delivered: 0,
-            tx,
-            sink_slot: FrameSinkSlot::default(),
-            sink: None,
+            last_delivered,
+            frame_out,
+            sink_slot,
             stats: input.stats.clone(),
             input,
-            clock: Arc::new(ClockSync::default()),
+            clock,
             audio,
             stop,
+            auto_ctx,
+            auto_detector: AutoTcpDetector::default(),
             drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
             rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
-        };
-        (rx, frames)
+        }
     }
 
     fn alive_now(&self, now: u64) -> u64 {
@@ -1405,9 +1769,12 @@ impl UdpRx {
     }
 
     fn send_hello(&mut self, now: u64) {
+        if self.first_hello_us == 0 {
+            self.first_hello_us = now;
+        }
         self.last_hello = now;
         let mut w = Writer::with_capacity(12);
-        w.udp_header(U_HELLO, 0, self.token).u32(self.last_delivered);
+        w.udp_header(U_HELLO, 0, self.token).u32(self.last_delivered.load(Relaxed));
         self.send(&w.0);
     }
 
@@ -1446,7 +1813,7 @@ impl UdpRx {
             .u8(flags)
             .u16(interval_ms)
             .u32(self.telem_seq)
-            .u32(self.last_delivered)
+            .u32(self.last_delivered.load(Relaxed))
             .u32(rtt_min_us)
             .u32(rtt_p95_us)
             .u32(cap_to_rx_avg_us)
@@ -1490,6 +1857,7 @@ impl UdpRx {
         }
         self.send_ping(start);
         self.last_telemetry = start;
+        self.last_auto_check = start;
         self.last_tick = start;
 
         let mut buf = vec![0u8; 2048];
@@ -1554,7 +1922,7 @@ impl UdpRx {
         self.last_rx_us = rx_now;
         match ty {
             U_VIDEO => {
-                if self.simulated_loss() {
+                if self.stats.video_tcp_active.load(Relaxed) || self.simulated_loss() {
                     return;
                 }
                 let (Some(fid), Some(idx), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
@@ -1591,6 +1959,9 @@ impl UdpRx {
                 self.audio.push(seq, rate, ch as u16, pcm);
             }
             U_HEARTBEAT => {
+                if self.stats.video_tcp_active.load(Relaxed) {
+                    return;
+                }
                 if let Some(last) = r.u32() {
                     if last > 0 && self.first_activity_us == 0 {
                         self.first_activity_us = now_us();
@@ -1731,17 +2102,50 @@ impl UdpRx {
             }
         }
         self.stats.record_frame_rx();
-        self.last_delivered = id;
+        self.last_delivered.store(id, Relaxed);
         let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
-        if self.sink.is_none() {
-            self.sink = self.sink_slot.take();
+        let mut out = self.frame_out.lock().unwrap();
+        if !self.stats.video_tcp_active.load(Relaxed) {
+            out.send(f);
         }
-        match &mut self.sink {
-            Some(sink) => sink(f),
-            None => {
-                let _ = self.tx.send(f);
+    }
+
+    fn trigger_auto_tcp_switch(&mut self, reason: &'static str) {
+        let Some(ctx) = self.auto_ctx.take() else { return };
+        crumb(&format!("auto video transport switching to TCP ({reason})"));
+        let stats = self.stats.clone();
+        let stop = self.stop.clone();
+        let _ = std::thread::Builder::new().name("tcp-video-rx".into()).spawn(move || {
+            if stop.load(Relaxed) {
+                return;
             }
-        }
+            let sock = match connect_video_tcp(ctx.control_addr, ctx.token) {
+                Ok(s) => s,
+                Err(e) => {
+                    crumb(&format!("auto TCP video switch unavailable ({e:#}), staying on UDP"));
+                    return;
+                }
+            };
+            if let Ok(cloned) = sock.try_clone() {
+                *ctx.closer_video_tcp.lock().unwrap() = Some(cloned);
+                if stop.load(Relaxed) {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+            let tcp_rx = TcpVideoRx {
+                sock,
+                frame_out: ctx.frame_out,
+                stats,
+                clock: ctx.clock,
+                last_delivered: ctx.last_delivered,
+                stop,
+                control_tcp: ctx.control_tcp,
+                ev_tx: ctx.ev_tx,
+                activate_on_keyframe: true,
+            };
+            tcp_rx.run();
+        });
     }
 
     fn tick(&mut self, now: u64) {
@@ -1750,15 +2154,17 @@ impl UdpRx {
         if now.saturating_sub(self.last_ping) >= if self.telemetry_enabled { 50_000 } else { 200_000 } {
             self.send_ping(now);
         }
+        let video_over_tcp = self.stats.video_tcp_active.load(Relaxed);
         if !self.hello_sent {
             if !self.stats.video_ready.load(Relaxed) {
                 return;
             }
             self.hello_sent = true;
             self.last_telemetry = now;
+            self.last_auto_check = now;
             self.send_hello(now);
         } else {
-            let hello_every = if self.first_video_us == 0 { 50_000 } else { 1_000_000 };
+            let hello_every = if !video_over_tcp && self.first_video_us == 0 { 50_000 } else { 1_000_000 };
             if now.saturating_sub(self.last_hello) >= hello_every {
                 self.send_hello(now);
             }
@@ -1767,6 +2173,32 @@ impl UdpRx {
             let interval_ms = (now.saturating_sub(self.last_telemetry) / 1000).min(u16::MAX as u64) as u16;
             self.last_telemetry = now;
             self.send_telemetry(interval_ms);
+        }
+        if video_over_tcp {
+            if !self.frames.is_empty() {
+                self.frames.clear();
+            }
+            return;
+        }
+        if self.auto_ctx.is_some() {
+            if let Some(reason) = AutoTcpDetector::check_startup(
+                self.hello_sent,
+                self.first_hello_us,
+                self.first_video_us,
+                now,
+            ) {
+                self.trigger_auto_tcp_switch(reason);
+            } else if now.saturating_sub(self.last_auto_check) >= 500_000 {
+                self.last_auto_check = now;
+                if let Some(reason) = self.auto_detector.on_window(
+                    self.stats.telem_pkts_expected.load(Relaxed),
+                    self.stats.telem_pkts_missing_orig.load(Relaxed),
+                    self.stats.telem_drops_net.load(Relaxed),
+                    self.stats.telem_keyframe_reqs.load(Relaxed),
+                ) {
+                    self.trigger_auto_tcp_switch(reason);
+                }
+            }
         }
 
         match self.next {
@@ -2132,6 +2564,7 @@ mod tests {
             bitrate_kbps: 58_000,
             hevc: false,
             chroma_444: false,
+            video_transport: VideoTransport::Auto,
             cursor_in_video: false,
             audio: true,
             clipboard: true,
@@ -2242,5 +2675,121 @@ mod tests {
         let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
         assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn auto_tcp_detector_triggers_on_sustained_qos_not_awdl() {
+        let mut det = AutoTcpDetector::default();
+        assert_eq!(det.on_window(0, 0, 0, 0), None);
+        // Periodic Wi-Fi AWDL loss (15%) with 0 dropped frames (repaired by NACK) must NOT switch.
+        let (mut exp, mut miss) = (0u32, 0u32);
+        for _ in 0..10 {
+            exp += 500;
+            miss += 75;
+            assert_eq!(det.on_window(exp, miss, 0, 0), None);
+        }
+        // Sustained QoS (>10% loss + frame drops) for 6 windows (~3 s) triggers switch.
+        let mut drops = 0u32;
+        let mut switched = false;
+        for _ in 0..6 {
+            exp += 500;
+            miss += 80;
+            drops += 1;
+            if det.on_window(exp, miss, drops, 0).is_some() {
+                switched = true;
+            }
+        }
+        assert!(switched);
+
+        // Severe loss (>25%) for 4 windows (~2 s) triggers even without drops counted yet.
+        let mut det2 = AutoTcpDetector::default();
+        assert_eq!(det2.on_window(0, 0, 0, 0), None);
+        let (mut e2, mut m2) = (0u32, 0u32);
+        for i in 0..4 {
+            e2 += 500;
+            m2 += 150;
+            let res = det2.on_window(e2, m2, 0, 0);
+            assert_eq!(res.is_some(), i == 3);
+        }
+
+        // Startup no-UDP-video timeout at 2 s.
+        assert_eq!(AutoTcpDetector::check_startup(true, 1_000, 0, 1_500_000), None);
+        assert!(AutoTcpDetector::check_startup(true, 1_000, 0, 2_100_000).is_some());
+        assert_eq!(AutoTcpDetector::check_startup(true, 1_000, 500_000, 5_000_000), None);
+    }
+
+    #[test]
+    fn tcp_video_rx_handshake_and_frame_delivery() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (ty, body) = read_msg(&mut s).unwrap();
+            assert_eq!(ty, VIDEO_HELLO);
+            assert_eq!(u32::from_le_bytes(body.try_into().unwrap()), TOKEN);
+            write_msg(&mut s, VIDEO_HELLO, &[0]).unwrap();
+            let (ty, body) = read_msg(&mut s).unwrap();
+            assert_eq!(ty, VIDEO_READY);
+            assert!(body.is_empty());
+            // Send a P-frame first (must be skipped), then a keyframe, then a P-frame.
+            for (fid, key, payload) in [(10u32, false, b"skip".as_slice()), (11, true, b"key-au"), (12, false, b"p-au")] {
+                let mut w = Writer::with_capacity(18 + payload.len());
+                w.u32((TCP_VIDEO_FRAME_HEADER + payload.len()) as u32)
+                    .u8(VIDEO_FRAME)
+                    .u8(key as u8)
+                    .u32(fid)
+                    .u64(1000 + fid as u64)
+                    .bytes(payload);
+                s.write_all(&w.0).unwrap();
+            }
+        });
+
+        let sock = connect_video_tcp(addr, TOKEN).unwrap();
+        let (frame_tx, frame_rx) = channel();
+        let sink_slot = FrameSinkSlot::default();
+        let frame_out = Arc::new(Mutex::new(FrameOutput { tx: frame_tx, sink_slot, sink: None }));
+        let stats = Arc::new(Stats::default());
+        stats.video_ready.store(true, Relaxed);
+        let clock = Arc::new(ClockSync::default());
+        let last_delivered = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ev_tx, _ev_rx) = channel();
+        let ctl_dummy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctl_sock = TcpStream::connect(ctl_dummy.local_addr().unwrap()).unwrap();
+        let tcp_rx = TcpVideoRx {
+            sock,
+            frame_out,
+            stats: stats.clone(),
+            clock,
+            last_delivered: last_delivered.clone(),
+            stop,
+            control_tcp: ctl_sock,
+            ev_tx,
+            activate_on_keyframe: true,
+        };
+        let th = std::thread::spawn(move || tcp_rx.run());
+        let f1 = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let f2 = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((f1.id, f1.key, f1.data.as_slice()), (11, true, b"key-au".as_slice()));
+        assert_eq!((f2.id, f2.key, f2.data.as_slice()), (12, false, b"p-au".as_slice()));
+        assert!(stats.video_tcp_active.load(Relaxed));
+        assert_eq!(last_delivered.load(Relaxed), 12);
+        server.join().unwrap();
+        th.join().unwrap();
+    }
+
+    #[test]
+    fn connect_video_tcp_falls_back_when_old_host_closes() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s);
+            // Old host ignores unknown VIDEO_HELLO and closes immediately.
+        });
+        assert!(connect_video_tcp(addr, TOKEN).is_err());
+        server.join().unwrap();
     }
 }

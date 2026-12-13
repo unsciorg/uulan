@@ -33,7 +33,7 @@ typedef void (*uulan_release_cb)(void *ctx);
 void uulan_free_string(char *s);
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
-/// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
+/// clipboard, chroma_444, video_transport, display_id, cursor_in_video, viewport_w, viewport_h, screen_w, screen_h,
 /// screen_scale}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see uulan_net_info in crates/mobile-ffi/src/lib.rs).
@@ -131,6 +131,7 @@ bool uulan_host_files_cancel_recv(uint32_t token);
 void uulan_host_notice(uint32_t token, const char *text);
 
 void uulan_net_stats(const UulanNet *h, uint64_t *frames, uint64_t *bytes, uint64_t *rtt_us);
+bool uulan_net_video_tcp(const UulanNet *h);
 bool uulan_net_audio_format(const UulanNet *h, uint32_t *rate, uint16_t *channels);
 /// Audio render thread: fills `n` interleaved samples, returns how many were real.
 size_t uulan_net_audio_pop(const UulanNet *h, int16_t *out, size_t n, uint32_t prebuffer_ms);

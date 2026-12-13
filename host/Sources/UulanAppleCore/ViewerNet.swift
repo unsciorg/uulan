@@ -61,6 +61,8 @@ public struct ViewerParams: Equatable, Sendable {
     public var audio: Bool
     public var clipboard: Bool
     public var chroma444: Bool
+    /// Video transport mode: "Auto", "Udp", or "Tcp".
+    public var videoTransport: String
     /// 0 = the host's main display.
     public var displayId: UInt32
     /// Ask the host to draw its pointer into the video (no local cursor).
@@ -84,6 +86,7 @@ public struct ViewerParams: Equatable, Sendable {
         audio: Bool = true,
         clipboard: Bool = true,
         chroma444: Bool = false,
+        videoTransport: String = "Auto",
         displayId: UInt32 = 0,
         cursorInVideo: Bool = false,
         viewport: (width: Int, height: Int)? = nil,
@@ -100,6 +103,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.audio = audio
         self.clipboard = clipboard
         self.chroma444 = chroma444
+        self.videoTransport = videoTransport
         self.displayId = displayId
         self.cursorInVideo = cursorInVideo
         self.viewport = viewport
@@ -118,6 +122,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.audio == rhs.audio &&
             lhs.clipboard == rhs.clipboard &&
             lhs.chroma444 == rhs.chroma444 &&
+            lhs.videoTransport == rhs.videoTransport &&
             lhs.displayId == rhs.displayId &&
             lhs.cursorInVideo == rhs.cursorInVideo &&
             lhs.viewport?.width == rhs.viewport?.width &&
@@ -137,6 +142,8 @@ public struct ViewerInfo: Equatable, Sendable {
     public var kbps = 0
     public var hevc = false
     public var chroma444 = false
+    public var videoTransport = "Auto"
+    public var videoTcp = false
     public var audio = false
     public var clipboard = false
     /// Files copied on either side paste on the other (P.flagFileClip).
@@ -205,11 +212,13 @@ public struct ViewerStats: Sendable {
     public var frames = 0
     public var bytes = 0
     public var rttUs: UInt64 = 0
+    public var videoTcp = false
 
-    public init(frames: Int = 0, bytes: Int = 0, rttUs: UInt64 = 0) {
+    public init(frames: Int = 0, bytes: Int = 0, rttUs: UInt64 = 0, videoTcp: Bool = false) {
         self.frames = frames
         self.bytes = bytes
         self.rttUs = rttUs
+        self.videoTcp = videoTcp
     }
 }
 
@@ -368,7 +377,7 @@ public struct UulanViewerFFI {
         stats: { h in
             var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
             uulan_net_stats(h, &frames, &bytes, &rtt)
-            return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt)
+            return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt, videoTcp: uulan_net_video_tcp(h))
         },
         audioFormat: { h in
             var rate: UInt32 = 0, ch: UInt16 = 0
@@ -542,6 +551,7 @@ public final class ViewerSession {
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
             "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
+            "video_transport": p.videoTransport,
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {
@@ -579,6 +589,8 @@ public final class ViewerSession {
         info.kbps = int("kbps")
         info.hevc = bool("hevc")
         info.chroma444 = bool("chroma_444")
+        info.videoTransport = o["video_transport"] as? String ?? "Auto"
+        info.videoTcp = bool("video_tcp")
         info.audio = bool("audio")
         info.clipboard = bool("clipboard")
         info.fileClip = bool("file_clip")

@@ -148,6 +148,41 @@ impl CodecPref {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoTransport {
+    Auto,
+    Udp,
+    Tcp,
+}
+
+impl VideoTransport {
+    pub const ALL: [VideoTransport; 3] = [VideoTransport::Auto, VideoTransport::Udp, VideoTransport::Tcp];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            VideoTransport::Auto => "Auto",
+            VideoTransport::Udp => "Udp",
+            VideoTransport::Tcp => "Tcp",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s {
+            "Udp" | "udp" => VideoTransport::Udp,
+            "Tcp" | "tcp" => VideoTransport::Tcp,
+            _ => VideoTransport::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoTransport::Auto => "自动",
+            VideoTransport::Udp => "UDP",
+            VideoTransport::Tcp => "TCP",
+        }
+    }
+}
+
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,6 +194,9 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
+    /// Video transport mode: Auto (UDP first, hot-switch to TCP on sustained UDP QoS/loss),
+    /// Udp (always UDP), or Tcp (dedicated TCP video connection; audio/input/ping stay on UDP).
+    pub video_transport: VideoTransport,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
@@ -183,6 +221,7 @@ impl Default for Settings {
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
+            video_transport: VideoTransport::Auto,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -228,6 +267,7 @@ impl Settings {
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
             chroma_444: self.chroma_444 && hevc,
+            video_transport: self.video_transport,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -570,6 +610,11 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+        assert_eq!(cfg.settings.video_transport, VideoTransport::Auto);
+        let mut s = cfg.settings;
+        s.video_transport = VideoTransport::Tcp;
+        let p = s.to_params("123456", 0, Some((1920, 1080)), true);
+        assert_eq!(p.video_transport, VideoTransport::Tcp);
     }
 
     #[test]
@@ -589,6 +634,11 @@ mod tests {
         for a in Appearance::ALL {
             let v: Appearance = serde_json::from_value(serde_json::Value::String(a.id().into())).unwrap();
             assert_eq!(v, a);
+        }
+        for t in VideoTransport::ALL {
+            let v: VideoTransport = serde_json::from_value(serde_json::Value::String(t.id().into())).unwrap();
+            assert_eq!(v, t);
+            assert_eq!(VideoTransport::from_id(t.id()), t);
         }
     }
 }

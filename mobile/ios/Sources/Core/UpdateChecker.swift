@@ -66,7 +66,7 @@ final class UpdateChecker: ObservableObject {
     var banner: AppUpdate? { offer.flatMap { $0.version == dismissed ? nil : $0 } }
 
     /// 和 uulan_core::update::RELEASES_URL 一致。
-    private static let releasesURL = URL(string: "https://api.github.com/repos/jizizr/uulan/releases?per_page=40")!
+    private static let releasesURL = URL(string: "https://api.github.com/repos/unsciorg/uulan/releases?per_page=40")!
     /// 查成功后多久再查。
     private static let interval: TimeInterval = 12 * 60 * 60
     /// 查失败（没网、GitHub 限流）后，至少隔这么久再自动重试。

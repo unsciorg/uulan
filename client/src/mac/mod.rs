@@ -516,6 +516,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
         "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
+        "video_transport": p.video_transport.id(),
         "audio": p.audio,
         "clipboard": p.clipboard,
         "display_id": p.display_id,
@@ -602,7 +603,9 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+fn params_key(
+    p: &uulan_core::net::Params,
+) -> (u16, u16, u16, u32, bool, bool, uulan_core::config::VideoTransport, bool, bool, u32, bool) {
     (
         p.width,
         p.height,
@@ -610,6 +613,7 @@ fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, b
         p.bitrate_kbps,
         p.hevc,
         p.chroma_444,
+        p.video_transport,
         p.audio,
         p.clipboard,
         p.display_id,
@@ -709,6 +713,7 @@ impl MacSession {
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
         let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
+        let video_tcp = v["video_tcp"].as_bool().unwrap_or(false);
         let displays: Vec<proto::DisplayInfo> = v["displays"]
             .as_array()
             .map(|a| {
@@ -785,6 +790,7 @@ impl MacSession {
             kbps,
             hevc,
             chroma_444,
+            video_tcp,
             display_id,
             displays,
             decoder: None,

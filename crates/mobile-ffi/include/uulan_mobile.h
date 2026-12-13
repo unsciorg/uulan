@@ -82,7 +82,7 @@ char *uulan_mobile_build_params(const char *settings_json, const char *password,
 // ---- Viewer network session (compatible with uulan.h) ----
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
-/// clipboard, chroma_444, display_id, cursor_in_video, swap_ctrl_cmd, viewport_w, viewport_h,
+/// clipboard, chroma_444, video_transport, display_id, cursor_in_video, swap_ctrl_cmd, viewport_w, viewport_h,
 /// screen_w, screen_h, screen_scale} (screen_*: this device's screen in pixels and its scale in
 /// percent; a host with no display of its own makes a virtual one that size).
 /// NULL on failure, reason in *err (free with uulan_free_string).
@@ -127,6 +127,7 @@ void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
 
 void uulan_net_stats(const UulanNet *h, uint64_t *frames, uint64_t *bytes, uint64_t *rtt_us);
+bool uulan_net_video_tcp(const UulanNet *h);
 bool uulan_net_audio_format(const UulanNet *h, uint32_t *rate, uint16_t *channels);
 size_t uulan_net_audio_pop(const UulanNet *h, int16_t *out, size_t n, uint32_t prebuffer_ms);
 

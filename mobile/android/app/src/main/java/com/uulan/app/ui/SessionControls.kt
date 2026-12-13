@@ -81,6 +81,7 @@ import com.uulan.app.model.Quality
 import com.uulan.app.model.Resolution
 import com.uulan.app.model.TouchMode
 import com.uulan.app.model.TransferItem
+import com.uulan.app.model.VideoTransport
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -895,6 +896,17 @@ fun SessionControlSidebar(
                                     }
                                     if (next != settings.codec) {
                                         engine.reconnectWith(newSettings = settings.copy(codec = next))
+                                    }
+                                },
+                            )
+                            WindowDropdownPreference(
+                                title = "视频传输",
+                                items = VideoTransport.entries.map { it.label },
+                                selectedIndex = VideoTransport.entries.indexOf(settings.videoTransport).coerceAtLeast(0),
+                                onSelectedIndexChange = { idx ->
+                                    val next = VideoTransport.entries[idx]
+                                    if (next != settings.videoTransport) {
+                                        engine.reconnectWith(newSettings = settings.copy(videoTransport = next))
                                     }
                                 },
                             )

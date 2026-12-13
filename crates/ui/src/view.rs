@@ -16,7 +16,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
+use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, VideoTransport, FPS_CHOICES};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -1294,6 +1294,24 @@ impl MainView {
             "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
         };
         let privacy_img = self.privacy_image_row(false, &theme, cx);
+        let transport_ix = VideoTransport::ALL.iter().position(|t| *t == st.video_transport);
+        let transport = segmented(
+            "video-transport-choice",
+            VideoTransport::ALL.iter().map(|t| t.label().to_string()).collect(),
+            transport_ix,
+            busy,
+            &theme,
+            cx.listener(|this, ix: &usize, _, cx| {
+                if let Some(t) = VideoTransport::ALL.get(*ix) {
+                    let t = *t;
+                    this.state.update(cx, |s, cx| {
+                        s.cfg.settings.video_transport = t;
+                        s.save();
+                        cx.notify();
+                    });
+                }
+            }),
+        );
         v_flex()
             .gap_5()
             .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
@@ -1310,6 +1328,13 @@ impl MainView {
                 v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效，会话中可在工具条里改", &theme)).child(
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
+                        .child(setting_row(
+                            "视频传输",
+                            Some("自动：默认 UDP，遇跨网 UDP 限速自动热切 TCP（音频/鼠标仍走 UDP）".into()),
+                            transport,
+                            false,
+                            &theme,
+                        ))
                         .child(toggle("clipboard", "剪贴板同步", "两边复制的文本与文件自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
                         .child(setting_row(
                             "4:4:4 清晰文字（办公/代码）",

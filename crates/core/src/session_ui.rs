@@ -3,7 +3,7 @@
 //! (the Mac glue sends `to_json` of these to the Swift side). Command ids are stable: Windows
 //! uses them as menu ids, the Mac viewer as NSMenuItem tags and in its events.
 
-use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
+use crate::config::{CodecPref, Quality, Resolution, Settings, VideoTransport, FPS_CHOICES};
 use crate::net::SessionInfo;
 use crate::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 use serde_json::{json, Value};
@@ -32,6 +32,7 @@ pub enum Cmd {
     Fps(u16),
     Quality(Quality),
     Codec(CodecPref),
+    VideoTransport(VideoTransport),
     Fullscreen,
     Game,
     Audio,
@@ -73,6 +74,7 @@ const ID_RES: u32 = 1100;
 const ID_FPS: u32 = 1200;
 const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
+const ID_TRANSPORT: u32 = 1450;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -84,6 +86,7 @@ impl Cmd {
             Cmd::Fps(f) => ID_FPS + pos(&FPS_CHOICES, f),
             Cmd::Quality(q) => ID_QUALITY + Quality::ALL.iter().position(|x| *x == q).unwrap_or(0) as u32,
             Cmd::Codec(c) => ID_CODEC + CodecPref::ALL.iter().position(|x| *x == c).unwrap_or(0) as u32,
+            Cmd::VideoTransport(t) => ID_TRANSPORT + VideoTransport::ALL.iter().position(|x| *x == t).unwrap_or(0) as u32,
             Cmd::Fullscreen => 1500,
             Cmd::Game => 1501,
             Cmd::Audio => 1502,
@@ -118,6 +121,9 @@ impl Cmd {
             _ if at(ID_FPS, FPS_CHOICES.len()).is_some() => Cmd::Fps(FPS_CHOICES[at(ID_FPS, FPS_CHOICES.len())?]),
             _ if at(ID_QUALITY, Quality::ALL.len()).is_some() => Cmd::Quality(Quality::ALL[at(ID_QUALITY, Quality::ALL.len())?]),
             _ if at(ID_CODEC, CodecPref::ALL.len()).is_some() => Cmd::Codec(CodecPref::ALL[at(ID_CODEC, CodecPref::ALL.len())?]),
+            _ if at(ID_TRANSPORT, VideoTransport::ALL.len()).is_some() => {
+                Cmd::VideoTransport(VideoTransport::ALL[at(ID_TRANSPORT, VideoTransport::ALL.len())?])
+            }
             1500 => Cmd::Fullscreen,
             1501 => Cmd::Game,
             1502 => Cmd::Audio,
@@ -264,6 +270,7 @@ pub struct Stream {
     pub kbps: u32,
     pub hevc: bool,
     pub chroma_444: bool,
+    pub video_tcp: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
     /// Hardware decoder (Windows only).
@@ -281,6 +288,7 @@ impl Stream {
             kbps: i.bitrate_kbps,
             hevc: i.hevc,
             chroma_444: i.chroma_444,
+            video_tcp: i.video_tcp,
             display_id: i.display_id,
             displays: i.displays.clone(),
             decoder,
@@ -499,6 +507,11 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         })
         .collect();
     out.push(Entry::sub("编码", Icon::Codec, items));
+    let items = VideoTransport::ALL
+        .iter()
+        .map(|t| Entry::cmd(t.label(), Cmd::VideoTransport(*t), s.video_transport == *t))
+        .collect();
+    out.push(Entry::sub("视频传输", Icon::Codec, items));
 }
 
 fn combo_items(st: &State, out: &mut Vec<Entry>) {
@@ -596,13 +609,14 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
                     (false, false) => "H.264",
                 };
                 more.push(Entry::info(format!(
-                    "{}  {}×{} @{}  {}  {:.0} Mbit/s",
+                    "{}  {}×{} @{}  {}  {:.0} Mbit/s  {}",
                     i.host_name,
                     i.width,
                     i.height,
                     i.fps,
                     codec,
-                    i.kbps as f64 / 1000.0
+                    i.kbps as f64 / 1000.0,
+                    if i.video_tcp { "TCP" } else { "UDP" }
                 )));
                 if let Some(d) = &i.decoder {
                     more.push(Entry::info(format!("解码：{d}")));
@@ -771,6 +785,10 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             s.codec = c;
             true
         }
+        Cmd::VideoTransport(t) => {
+            s.video_transport = t;
+            true
+        }
         Cmd::Audio => {
             s.audio = !s.audio;
             true
@@ -860,6 +878,9 @@ pub fn stream_options_json() -> Value {
         "codecs": CodecPref::ALL.iter().map(|c| {
             json!({ "id": c.id(), "label": c.label() })
         }).collect::<Vec<_>>(),
+        "video_transports": VideoTransport::ALL.iter().map(|t| {
+            json!({ "id": t.id(), "label": t.label() })
+        }).collect::<Vec<_>>(),
         "appearances": Appearance::ALL.iter().map(|a| {
             json!({ "id": a.id(), "label": a.label() })
         }).collect::<Vec<_>>(),
@@ -909,6 +930,7 @@ mod tests {
             kbps: 80_000,
             hevc: true,
             chroma_444: false,
+            video_tcp: false,
             display_id: 2,
             displays: (1..=displays as u32)
                 .map(|id| DisplayInfo { id, width: 2560, height: 1440, main: id == 1, name: format!("D{id}") })

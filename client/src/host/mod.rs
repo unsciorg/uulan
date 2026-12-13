@@ -21,6 +21,7 @@ pub(crate) mod privacy;
 mod reason;
 pub mod service;
 mod session;
+mod tcp_video;
 mod udp;
 pub mod vdisplay;
 

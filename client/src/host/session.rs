@@ -7,6 +7,7 @@ use super::clipboard::{self, Clipboard, Copied};
 use super::displays::{self, Display};
 use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
+use super::tcp_video::{TcpVideo, TcpVideoSlot};
 use super::udp::{Handlers, Udp};
 use super::{log, Server};
 use crate::files::{Dir, EventFn, FileEvent, FileLink, Purpose, Shelf};
@@ -66,6 +67,8 @@ pub struct Ctl {
     /// The viewer's requested bitrate: the rate control's ceiling.
     ceiling_kbps: u32,
     adaptive: bool,
+    /// Set when TCP video attaches so the video loop clamps the starting bitrate to 30 Mbps.
+    tcp_clamp_pending: AtomicBool,
     viewport: Mutex<Option<(u32, u32)>>,
     viewport_changed: AtomicBool,
     pub cursor_scale: AtomicU32,
@@ -118,6 +121,7 @@ pub struct Session {
     shelf: Arc<Shelf>,
     file_clip_bidir: bool,
     udp: Arc<Udp>,
+    tcp_video: Arc<TcpVideoSlot>,
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
     privacy: Mutex<Privacy>,
@@ -172,6 +176,7 @@ impl Session {
         self.ctl.stop.store(true, Relaxed);
         self.files_cv.notify_all();
         self.shelf.clear();
+        self.tcp_video.close();
         self.udp.end_session(self.token);
         if let Some(i) = self.input.lock().unwrap().take() {
             i.release_all();
@@ -280,6 +285,9 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let _ = rd.set_read_timeout(None);
     if ty == FILE_HELLO {
         return files_connect(&server, stream, ip, &body);
+    }
+    if ty == VIDEO_HELLO {
+        return video_connect(&server, stream, ip, &body);
     }
     if ty != T_HELLO {
         return;
@@ -391,6 +399,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         kbps: AtomicU32::new(if telemetry { kbps.min(adapt::START_KBPS) } else { kbps }),
         ceiling_kbps: kbps,
         adaptive: telemetry,
+        tcp_clamp_pending: AtomicBool::new(false),
         viewport: Mutex::new(hello_viewport),
         viewport_changed: AtomicBool::new(false),
         cursor_scale: AtomicU32::new(1f32.to_bits()),
@@ -399,6 +408,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         fail: Mutex::new(None),
         switch_to: Mutex::new(None),
     });
+    let tcp_video = Arc::new(TcpVideoSlot::default());
     let session = Arc::new(Session {
         ctl: ctl.clone(),
         token,
@@ -408,6 +418,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         shelf: Arc::new(Shelf::default()),
         file_clip_bidir,
         udp: server.udp.clone(),
+        tcp_video: tcp_video.clone(),
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
         privacy: Mutex::new(Privacy::default()),
@@ -450,11 +461,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
 
     let (tx, rx) = sync_channel(1);
     {
-        let (ctl, udp, display) = (ctl.clone(), server.udp.clone(), display.clone());
+        let (ctl, udp, tcp_video, display) = (ctl.clone(), server.udp.clone(), tcp_video.clone(), display.clone());
         let req = (req_w as u32, req_h as u32);
         let _ = std::thread::Builder::new()
             .name("host-video".into())
-            .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, cursor_in_video, token, tx));
+            .spawn(move || video_main(ctl, udp, tcp_video, display, req, codec == 1, want_444, cursor_in_video, token, tx));
     }
     let init = rx.recv().unwrap_or_else(|_| Err(super::reason::err(super::reason::VIDEO_THREAD_DIED)));
     let init = match init {
@@ -553,6 +564,37 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let reason = ctl.fail.lock().unwrap().take().unwrap_or_else(|| "connection closed".into());
     session.stop(&reason, 0);
     server.finished(&session);
+}
+
+/// The viewer's optional TCP video connection (VIDEO_HELLO with the current session's token).
+fn video_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) {
+    let token = TcpVideo::hello_token(body);
+    let cur = server.current.lock().unwrap().clone();
+    let Some(s) = cur.filter(|s| Some(s.token) == token && s.ip == ip && s.started.load(Relaxed) && !s.stopped.load(Relaxed))
+    else {
+        log(format!("TCP video connection from {ip} refused: no such session"));
+        return TcpVideo::reject(stream);
+    };
+    let ctl_ready = s.ctl.clone();
+    let ctl_kf = s.ctl.clone();
+    match TcpVideo::accept(
+        stream,
+        Box::new(move || {
+            log("TCP video channel ready");
+            ctl_ready.tcp_clamp_pending.store(true, Relaxed);
+            ctl_ready.request_keyframe();
+        }),
+        Box::new(move || ctl_kf.request_keyframe()),
+    ) {
+        Ok(tv) => {
+            log(format!("TCP video connection from {ip}"));
+            s.tcp_video.attach(tv);
+            if s.stopped.load(Relaxed) {
+                s.tcp_video.close();
+            }
+        }
+        Err(e) => log(format!("TCP video connection from {ip}: {e:#}")),
+    }
 }
 
 /// The viewer's file connection (FILE_HELLO with the current session's token, from its address).
@@ -876,6 +918,7 @@ fn raise_priority() {
 fn video_main(
     ctl: Arc<Ctl>,
     udp: Arc<Udp>,
+    tcp_video: Arc<TcpVideoSlot>,
     display: Display,
     req: (u32, u32),
     hevc: bool,
@@ -902,7 +945,14 @@ fn video_main(
     let next_id = Arc::new(AtomicU32::new(1));
     let out: Output = {
         let udp = udp.clone();
-        Arc::new(move |e: Encoded| udp.send_frame(e.data, e.key, e.capture_us, e.id, token))
+        let tcp_video = tcp_video.clone();
+        Arc::new(move |e: Encoded| {
+            if let Some(tv) = tcp_video.get() {
+                tv.send_frame(e.data, e.key, e.capture_us, e.id);
+            } else {
+                udp.send_frame(e.data, e.key, e.capture_us, e.id, token);
+            }
+        })
     };
     // The capture, the encoder, the session and stream sizes, and how long each took to open.
     type Pipeline = (Capture, Encoder, (u32, u32), (u32, u32), [u128; 2]);
@@ -977,7 +1027,7 @@ fn video_main(
     let mut current = (display.device.clone(), display.virt);
     loop {
         let c = cap.as_mut().unwrap();
-        let mut to = match video_loop(&ctl, &udp, c, &mut enc, base, &mut cur, &next_id, &out, token) {
+        let mut to = match video_loop(&ctl, &udp, &tcp_video, c, &mut enc, base, &mut cur, &next_id, &out, token) {
             Ok(None) => break,
             Ok(Some(d)) => d,
             Err(e) => {
@@ -1054,6 +1104,7 @@ fn video_main(
 fn video_loop(
     ctl: &Ctl,
     udp: &Udp,
+    tcp_video: &TcpVideoSlot,
     cap: &mut Capture,
     enc_slot: &mut Option<Encoder>,
     base: (u32, u32),
@@ -1134,9 +1185,32 @@ fn video_loop(
             log(if hidden { "viewer minimized: 10 fps" } else { "viewer restored" });
             was_hidden = hidden;
         }
+        if ctl.tcp_clamp_pending.swap(false, Relaxed) {
+            let now = Instant::now();
+            let clamped = if let Some(rc) = rate.as_mut() {
+                rc.clamp_for_tcp(TCP_VIDEO_START_KBPS, now)
+            } else {
+                let cur_kbps = ctl.kbps.load(Relaxed);
+                (cur_kbps > TCP_VIDEO_START_KBPS).then_some(TCP_VIDEO_START_KBPS)
+            };
+            if let Some(kbps) = clamped {
+                let old = ctl.kbps.swap(kbps, Relaxed);
+                if !hidden {
+                    enc.set_rate(fps, effective_kbps(kbps, base, *cur));
+                }
+                log(format!("TCP video start cap: bitrate {} -> {} Mbit/s", old / 1000, kbps / 1000));
+                targets_rev += 1;
+                let mut t = Writer::with_capacity(12);
+                t.u8(STREAM_TARGETS_SCHEMA).u8(3).u16(ctl.fps.load(Relaxed) as u16).u32(kbps).u32(targets_rev);
+                ctl.send(T_STREAM_TARGETS, &t.0);
+            }
+        }
         if let Some(rc) = rate.as_mut() {
-            for rep in udp.take_telemetry(token) {
-                let Some((kbps, why)) = rc.on_report(rep, udp.stats.bytes.load(Relaxed), Instant::now()) else { continue };
+            let reports = udp.take_telemetry(token);
+            for (idx, rep) in reports.into_iter().enumerate() {
+                let tcp_cong = idx == 0 && tcp_video.take_congested();
+                let sent_bytes = udp.stats.bytes.load(Relaxed) + tcp_video.bytes();
+                let Some((kbps, why)) = rc.on_report(rep, sent_bytes, tcp_cong, Instant::now()) else { continue };
                 let old = ctl.kbps.swap(kbps, Relaxed);
                 if !hidden {
                     enc.set_rate(fps, effective_kbps(kbps, base, *cur));
@@ -1250,10 +1324,10 @@ fn video_loop(
                 s.frames.load(Relaxed),
                 s.encode_us_sum.load(Relaxed),
                 s.keyframes.load(Relaxed),
-                u.bytes.load(Relaxed),
-                u.retransmits.load(Relaxed),
-                u.cap_to_tx_sum_us.load(Relaxed),
-                u.frames.load(Relaxed),
+                u.bytes.load(Relaxed) + tcp_video.bytes(),
+                u.retransmits.load(Relaxed) + tcp_video.drops(),
+                u.cap_to_tx_sum_us.load(Relaxed) + tcp_video.cap_to_tx_sum_us(),
+                u.frames.load(Relaxed) + tcp_video.frames(),
                 u.retx_deduped.load(Relaxed),
             ];
             let d: Vec<u64> = now.iter().zip(prev.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();

@@ -32,6 +32,7 @@ import com.uulan.app.model.FPS_CHOICES
 import com.uulan.app.model.Quality
 import com.uulan.app.model.Resolution
 import com.uulan.app.model.TouchMode
+import com.uulan.app.model.VideoTransport
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
@@ -163,6 +164,15 @@ fun SettingsTab(
                             val picked = CodecPref.entries[idx]
                             if (picked == CodecPref.Hevc && !hevcAvailable) return@WindowDropdownPreference
                             engine.updateSettings { it.copy(codec = picked) }
+                        },
+                    )
+                    WindowDropdownPreference(
+                        title = "视频传输",
+                        summary = "自动：默认 UDP，遇跨网 UDP 限速自动热切 TCP（音频/鼠标仍走 UDP）",
+                        items = VideoTransport.entries.map { it.label },
+                        selectedIndex = VideoTransport.entries.indexOf(settings.videoTransport).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            engine.updateSettings { it.copy(videoTransport = VideoTransport.entries[idx]) }
                         },
                     )
                     val hevc444Supported = uiState.codecSummary?.hevc444Available == true

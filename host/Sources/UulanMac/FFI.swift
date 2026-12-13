@@ -316,6 +316,7 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     p.audio = bool("audio", true)
     p.clipboard = bool("clipboard", true)
     p.chroma444 = bool("chroma_444", false)
+    p.videoTransport = obj["video_transport"] as? String ?? "Auto"
     p.displayId = UInt32(clamping: int("display_id", 0))
     p.cursorInVideo = bool("cursor_in_video", false)
     let sw = int("screen_w", 0), sh = int("screen_h", 0)
@@ -338,6 +339,8 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "kbps": i.kbps,
         "hevc": i.hevc,
         "chroma_444": i.chroma444,
+        "video_transport": i.videoTransport,
+        "video_tcp": i.videoTcp,
         "token": Int(i.token),
         "peer_ip": i.peerIP,
         "file_clip_bidir": i.fileClipBidir,

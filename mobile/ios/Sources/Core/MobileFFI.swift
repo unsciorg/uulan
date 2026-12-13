@@ -98,6 +98,7 @@ struct DesktopConfigSettings: Equatable, Codable {
     var customMbps: Int = 80
     var codec: String = "Auto"
     var chroma444: Bool = false
+    var videoTransport: String = "Auto"
     var audio: Bool = true
     var clipboard: Bool = true
     var cursorInVideo: Bool = false
@@ -113,6 +114,7 @@ struct DesktopConfigSettings: Equatable, Codable {
         case customMbps = "custom_mbps"
         case codec
         case chroma444 = "chroma_444"
+        case videoTransport = "video_transport"
         case audio, clipboard
         case cursorInVideo = "cursor_in_video"
         case swapCtrlCmd = "swap_ctrl_cmd"
@@ -132,6 +134,7 @@ struct DesktopConfigSettings: Equatable, Codable {
         customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? 80
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "Auto"
         chroma444 = try c.decodeIfPresent(Bool.self, forKey: .chroma444) ?? false
+        videoTransport = try c.decodeIfPresent(String.self, forKey: .videoTransport) ?? "Auto"
         audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? true
         clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
         cursorInVideo = try c.decodeIfPresent(Bool.self, forKey: .cursorInVideo) ?? false
@@ -151,6 +154,7 @@ struct DesktopConfigSettings: Equatable, Codable {
         s.customMbps = customMbps
         s.codec = UulanCodecPref(rawValue: codec) ?? .auto
         s.chroma444 = chroma444
+        s.videoTransport = UulanVideoTransport(rawValue: videoTransport) ?? .auto
         s.audio = audio
         s.clipboard = clipboard
         s.cursorInVideo = cursorInVideo
@@ -165,6 +169,7 @@ struct DesktopConfigSettings: Equatable, Codable {
         customMbps = s.customMbps
         codec = s.codec.rawValue
         chroma444 = s.chroma444
+        videoTransport = s.videoTransport.rawValue
         audio = s.audio
         clipboard = s.clipboard
         cursorInVideo = s.cursorInVideo
@@ -287,7 +292,7 @@ enum MobileBridge {
             stats: { h in
                 var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
                 uulan_net_stats(h, &frames, &bytes, &rtt)
-                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt)
+                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt, videoTcp: uulan_net_video_tcp(h))
             },
             audioFormat: { h in
                 var rate: UInt32 = 0, ch: UInt16 = 0

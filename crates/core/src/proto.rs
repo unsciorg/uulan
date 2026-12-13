@@ -168,6 +168,22 @@ pub const FILE_END_CANCELLED: u8 = 2;
 pub const FILE_CANCEL_ERROR: u8 = 0;
 pub const FILE_CANCEL_USER: u8 = 1;
 
+// Optional TCP video connection: a separate TCP connection to the control port whose first message
+// is VIDEO_HELLO (u32 session token). Keeps video away from UDP QoS while audio, mouse moves,
+// ping/pong and telemetry continue over UDP.
+pub const VIDEO_HELLO: u8 = 0x50;
+/// Client -> host on the video TCP connection once decoder/renderer & FrameSink are ready.
+pub const VIDEO_READY: u8 = 0x51;
+/// Host -> client on the video TCP connection: u8 flags(bit0=keyframe), u32 frame_id,
+/// u64 capture_us, followed by raw Annex-B access unit bytes.
+pub const VIDEO_FRAME: u8 = 0x52;
+/// Header after u32 len on VIDEO_FRAME: u8 type + u8 flags + u32 frame_id + u64 capture_us.
+pub const TCP_VIDEO_FRAME_HEADER: usize = 14;
+/// Maximum TCP video message length (16 MiB, enough for high-bitrate 4K keyframes).
+pub const MAX_VIDEO_FRAME: usize = 16 << 20;
+/// Starting bitrate cap (kbps) when video runs over TCP (avoids initial WAN bufferbloat).
+pub const TCP_VIDEO_START_KBPS: u32 = 30_000;
+
 // UDP
 pub const U_VIDEO: u8 = 0x10;
 pub const U_HELLO: u8 = 0x11;

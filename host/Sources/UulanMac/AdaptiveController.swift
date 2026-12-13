@@ -49,6 +49,10 @@ struct OneSecMetrics {
     /// The pace controller can't slow the send rate any further, so client loss now means
     /// the bitrate itself is too high for the link.
     var paceAtFloor: Bool = false
+    /// Video frames are currently carried over TCP instead of UDP.
+    var tcpVideo: Bool = false
+    /// Frames dropped by the TCP video sender's bounded queue during this second.
+    var tcpDrops: Int = 0
 }
 
 /// Picks the UDP pacing rate from client loss reports (1 Hz). Large frames (keyframes, scene
@@ -207,6 +211,19 @@ final class AdaptiveController {
         return max(floorKbps, min(ceilingKbps, raw))
     }
 
+    /// Caps the starting bitrate when video starts or switches to TCP so cross-ISP WAN links
+    /// start gently (30 Mbps) and probe upward cleanly without initial bufferbloat.
+    func clampForTcp(capKbps: Int = P.tcpVideoStartKbps, nowUs: UInt64 = Clock.nowUs()) -> RateChange? {
+        let cap = max(floorKbps, min(ceilingKbps, capKbps))
+        guard netCapKbps > cap || currentKbps > cap else { return nil }
+        let newNetCap = min(netCapKbps, cap)
+        resetStreaks()
+        probe = nil
+        let change = apply(newRungIdx: rungIdx, newNetCap: newNetCap, reason: P.reasonNetwork, nowUs: nowUs)
+        initialKbps = min(initialKbps, currentKbps)
+        return change
+    }
+
     /// Evaluates one 1-second window. Returns a `RateChange` if `(fps, kbps)` changed.
     func tick(_ m: OneSecMetrics, nowUs: UInt64 = Clock.nowUs()) -> RateChange? {
         // Update RTT baseline when fresh client telemetry reports RTT.
@@ -226,27 +243,25 @@ final class AdaptiveController {
         let lossRate = m.pktsExpected > 0 ? Double(m.pktsMissingOrig) / Double(m.pktsExpected) : 0.0
 
         // 1. Network-bound (local send queue/sustained send errors always active; client loss/drops when fresh).
-        let localNetBad = m.sendQueueP95Us > 5_000 || m.sendErrors >= 3
+        // Under TCP video on ~50 ms WAN links a large keyframe write can legitimately queue >5 ms,
+        // so judge local TCP congestion at >25 ms queue wait or actual bounded-queue frame drops.
+        let localNetBad = m.tcpVideo
+            ? (m.sendQueueP95Us > 25_000 || m.tcpDrops > 0 || m.sendErrors >= 3)
+            : (m.sendQueueP95Us > 5_000 || m.sendErrors >= 3)
         let clientRttThreshold = baselineRttUs + max(2_000, baselineRttUs / 2)
         // Client loss cuts the bitrate only once pacing is at its floor: until then the pace
         // controller handles it (bursts, not the average rate, are what a slow hop drops).
-        let lossBad = m.clientFresh && m.paceAtFloor && (
+        let lossBad = !m.tcpVideo && m.clientFresh && m.paceAtFloor && (
             (m.pktsExpected >= 200 && lossRate > 0.01 && m.rttP95Us > clientRttThreshold) ||
             m.dropsNet > 0
         )
-        // Delay-based (Wi-Fi): queues in the access point fill up long before packets drop. A
-        // standing queue (the link can't carry the bitrate) raises every round trip of the
-        // window, so judge by the smallest one (the client pings every 50 ms). A radio that
-        // leaves the channel now and then (AWDL, Wi-Fi power save) raises only some: their p95
-        // jumps to 20-360 ms while the minimum stays at ~2 ms, even with the stream nearly idle.
-        // Judging by p95 cut the bitrate 20 % at every such hiccup, and as the cuts piled up the
-        // resolution too, so the picture got blurrier the longer a session ran. Same rule as
-        // the Windows host (client/src/host/adapt.rs).
+        // Delay-based: judge purely by queueing delay above the baseline RTT so both 1 ms LANs
+        // and ~50 ms cross-ISP links work without falsely treating a 50 ms baseline as congestion.
         let queueUs = m.rttMinUs > baselineRttUs ? m.rttMinUs - baselineRttUs : 0
         let delayBad = m.clientFresh && m.rttMinUs > 0 && baselineRttUs > 0 &&
-            (queueUs > max(10_000, baselineRttUs) || m.rttMinUs > 25_000)
+            queueUs > max(15_000, baselineRttUs / 2)
         let clientNetBad = lossBad || delayBad
-        lastNetBad = clientNetBad || (m.sendQueueP95Us > 5_000 || m.sendErrors >= 3)
+        lastNetBad = clientNetBad || localNetBad
         let netBad = localNetBad || clientNetBad
         if netBad || (m.clientFresh && lossRate >= 0.01) {
             netCleanSecs = 0

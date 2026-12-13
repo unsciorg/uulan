@@ -61,6 +61,16 @@ public enum P {
     /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
     /// 1 no such session, 2 file transfer not available in this host.
     public static let fileHello: UInt8 = 0x40
+    /// Optional TCP video connection to the control port (u32 session token). Reply: u8 0 ok, 1 no such session.
+    public static let videoHello: UInt8 = 0x50
+    /// Client -> host on the TCP video connection once decoder/renderer are ready.
+    public static let videoReady: UInt8 = 0x51
+    /// Host -> client on the TCP video connection: u8 flags(bit0=key), u32 frame_id, u64 capture_us, Annex-B AU.
+    public static let videoFrame: UInt8 = 0x52
+    public static let tcpVideoFrameHeader = 14
+    public static let maxVideoFrame = 16 << 20
+    /// Starting bitrate cap (kbps) when video runs over TCP.
+    public static let tcpVideoStartKbps = 30_000
     public static let hiddenFps = 10
     public static let reasonInit: UInt8 = 0
     public static let reasonEncode: UInt8 = 1

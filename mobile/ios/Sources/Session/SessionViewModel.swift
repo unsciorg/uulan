@@ -484,7 +484,8 @@ final class SessionViewModel: ObservableObject {
             chroma444: info.chroma444,
             fps: fps,
             rttUs: st.rttUs,
-            mbps: mbps
+            mbps: mbps,
+            videoTcp: st.videoTcp
         )
     }
 
