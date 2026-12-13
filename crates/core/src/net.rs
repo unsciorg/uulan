@@ -1172,6 +1172,42 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
+    let (frame_tx, frame_rx) = channel();
+    let frame_sink = FrameSinkSlot::default();
+    let frame_out = Arc::new(Mutex::new(FrameOutput {
+        tx: frame_tx,
+        sink_slot: frame_sink.clone(),
+        sink: None,
+    }));
+    let clock = Arc::new(ClockSync::default());
+    let last_delivered = Arc::new(AtomicU32::new(0));
+
+    if let Some(video_sock) = initial_video_tcp {
+        let tcp_rx = TcpVideoRx {
+            sock: video_sock,
+            frame_out: frame_out.clone(),
+            stats: stats.clone(),
+            clock: clock.clone(),
+            last_delivered: last_delivered.clone(),
+            stop: stop.clone(),
+            control_tcp: control_tcp_for_video.try_clone()?,
+            ev_tx: ev_tx.clone(),
+            activate_on_keyframe: false,
+        };
+        std::thread::Builder::new().name("tcp-video-rx".into()).spawn(move || tcp_rx.run())?;
+    }
+
+    let auto_ctx = (p.video_transport == VideoTransport::Auto).then(|| AutoSwitchCtx {
+        control_addr: addr,
+        token: info.token,
+        frame_out: frame_out.clone(),
+        clock: clock.clone(),
+        last_delivered: last_delivered.clone(),
+        closer_video_tcp,
+        control_tcp: control_tcp_for_video,
+        ev_tx,
+    });
+
     let mut rx = UdpRx::new_shared(
         udp,
         host_udp,
