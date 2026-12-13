@@ -1640,6 +1640,7 @@ struct UdpRx {
     /// sends its backlog first, so repairs take several RTTs and retrying sooner duplicates them.
     repair_us: u64,
     frame_out: Arc<Mutex<FrameOutput>>,
+    #[cfg(test)]
     sink_slot: FrameSinkSlot,
     input: Arc<InputSender>,
     stats: Arc<Stats>,
@@ -1703,6 +1704,7 @@ impl UdpRx {
         last_delivered: Arc<AtomicU32>,
         auto_ctx: Option<AutoSwitchCtx>,
     ) -> Self {
+        #[cfg(test)]
         let sink_slot = frame_out.lock().unwrap().sink_slot.clone();
         UdpRx {
             sock,
@@ -1731,6 +1733,7 @@ impl UdpRx {
             repair_us: 0,
             last_delivered,
             frame_out,
+            #[cfg(test)]
             sink_slot,
             stats: input.stats.clone(),
             input,

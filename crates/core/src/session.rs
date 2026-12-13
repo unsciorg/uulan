@@ -353,6 +353,7 @@ mod tests {
             swap_ctrl_cmd: false,
             viewport: None,
             screen: None,
+            video_transport: crate::config::VideoTransport::Auto,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();
