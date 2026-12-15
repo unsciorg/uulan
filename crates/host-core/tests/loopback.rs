@@ -201,6 +201,7 @@ fn params(password: &str) -> Params {
         swap_ctrl_cmd: false,
         viewport: None,
         screen: None,
+        video_transport: uulan_core::config::VideoTransport::Auto,
         regions: false,
     }
 }
@@ -320,4 +321,34 @@ fn viewer_and_engine_over_loopback() {
     assert!(events.iter().any(|e| e == "interval"), "{events:?}");
     assert!(events.iter().any(|e| e == "stream_resize"), "{events:?}");
     let _ = std::fs::remove_file(&tlog);
+}
+
+#[test]
+fn tcp_video_over_loopback() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let host = Arc::new(FakeHost { seen: seen.clone() });
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, telemetry_log: None, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+
+    let mut p = params("pw");
+    p.video_transport = uulan_core::config::VideoTransport::Tcp;
+    let client = net::connect("127.0.0.1", server.port(), &p).unwrap();
+    assert!(client.info.video_tcp);
+    client.signal_video_ready();
+
+    let mut got = Vec::new();
+    let t = Instant::now();
+    while got.len() < 10 && t.elapsed() < Duration::from_secs(5) {
+        if let Ok(f) = client.frames.recv_timeout(Duration::from_millis(200)) {
+            assert_eq!(u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.id);
+            assert_eq!(f.data.len(), 3000 + (f.id as usize % 7) * 1000);
+            got.push(f.id);
+        }
+    }
+    assert!(got.len() >= 10, "frames: {got:?}");
+    assert!(got.windows(2).all(|w| w[0] < w[1]));
+    assert!(client.stats.video_tcp_active.load(Relaxed));
+
+    server.disconnect();
+    wait_for("platform stop", || seen.lock().unwrap().stopped);
 }

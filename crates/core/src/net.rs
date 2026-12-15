@@ -1190,6 +1190,16 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
+    let (frame_tx, frame_rx) = channel();
+    let frame_sink = FrameSinkSlot::default();
+    let frame_out = Arc::new(Mutex::new(FrameOutput {
+        tx: frame_tx,
+        sink_slot: frame_sink.clone(),
+        sink: None,
+    }));
+    let clock = Arc::new(ClockSync::default());
+    let last_delivered = Arc::new(AtomicU32::new(0));
+
     if let Some(video_sock) = initial_video_tcp {
         let tcp_rx = TcpVideoRx {
             sock: video_sock,
