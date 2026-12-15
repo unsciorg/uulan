@@ -396,8 +396,22 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b2[1..5].try_into().unwrap()), 3);
         assert_eq!(&b2[13..], b"reg-au");
 
-        let iv = slot.take_interval();
-        assert!(iv.active && iv.frames == 2 && iv.drops >= 1 && iv.bytes > 0);
+        let mut total_frames = 0u64;
+        let mut total_drops = 0u32;
+        let mut total_bytes = 0u64;
+        let mut last_active = false;
+        let stat_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while total_frames < 2 && std::time::Instant::now() < stat_deadline {
+            let iv = slot.take_interval();
+            last_active |= iv.active;
+            total_frames += iv.frames;
+            total_drops += iv.drops;
+            total_bytes += iv.bytes;
+            if total_frames < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(last_active && total_frames == 2 && total_drops >= 1 && total_bytes > 0);
         slot.close();
     }
 }
