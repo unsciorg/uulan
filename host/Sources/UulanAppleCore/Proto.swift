@@ -52,6 +52,13 @@ public enum P {
     public static let privacyModeOff: UInt8 = 0
     public static let privacyModeCover: UInt8 = 1
     public static let privacyModeDisplaysOff: UInt8 = 2
+
+    /// ViewerInfo.caps: what the host can do (crates/core/src/proto.rs CAP_*).
+    public static let capPrivacyCover: UInt32 = 1 << 0
+    public static let capDisplaysOff: UInt32 = 1 << 1
+    public static let capSuperScreen: UInt32 = 1 << 2
+    public static let capPrivacyImage: UInt32 = 1 << 3
+    public static let capFilePull: UInt32 = 1 << 6
     /// Client -> host: send the files on your clipboard over the file connection.
     public static let filePull: UInt8 = 0x21
     /// Host -> client right before the host ends a session because of a problem on its side:

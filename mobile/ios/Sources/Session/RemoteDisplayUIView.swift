@@ -1008,7 +1008,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         for press in presses {
             guard let key = press.key else { continue }
             let usage = UInt16(truncatingIfNeeded: key.keyCode.rawValue)
-            guard let rawSc = UulanScancode.fromHIDUsage(usage) else { continue }
+            guard let rawSc = MobileBridge.scancode(hidUsage: usage) else { continue }
             handled = true
             if rawSc == UulanScancode.capsLock {
                 viewModel.session.key(UulanScancode.capsLock, down: true)
@@ -1029,7 +1029,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         for press in presses {
             guard let key = press.key else { continue }
             let usage = UInt16(truncatingIfNeeded: key.keyCode.rawValue)
-            guard let rawSc = UulanScancode.fromHIDUsage(usage) else { continue }
+            guard let rawSc = MobileBridge.scancode(hidUsage: usage) else { continue }
             handled = true
             if rawSc == UulanScancode.capsLock { continue }
             let sc = viewModel.swapCmdCtrl ? UulanScancode.swapCmdCtrl(rawSc) : rawSc

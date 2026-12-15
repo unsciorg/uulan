@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 
 /// Splits an Annex B stream into access units (a new one starts at the first AUD / parameter set /
 /// prefix SEI / first slice segment after a slice of the current one).
-fn access_units(data: &[u8]) -> Vec<&[u8]> {
+pub(super) fn access_units(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 < data.len() {

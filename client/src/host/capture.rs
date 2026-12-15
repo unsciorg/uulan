@@ -215,7 +215,8 @@ pub struct Capture {
     gdi_name: String,
     /// FP16 -> SDR for an HDR monitor, made when its first FP16 frame comes.
     tonemap: Option<super::hdr::Tonemap>,
-    /// Times the desktop changed so far, also the changes we were too slow to take one by one.
+    /// Times the desktop changed since the video loop last took the count, also the changes we
+    /// were too slow to take one by one.
     pub updates: u64,
 }
 

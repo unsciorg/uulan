@@ -3,17 +3,9 @@
 
 use windows::core::HRESULT;
 
-/// An error whose text is already written for the viewer (see [`for_viewer`]).
-#[derive(Debug)]
-pub struct ForViewer(pub String);
-
-impl std::fmt::Display for ForViewer {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ForViewer {}
+/// An error whose text is already written for the viewer (see [`for_viewer`]); the engine
+/// (host-core) looks for the same type.
+pub use uulan_host_core::ForViewer;
 
 pub fn err(text: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(ForViewer(text.into()))
@@ -94,19 +86,8 @@ pub const REPLACED_WHILE_STARTING: &str = "另一台设备同时连接了对方�
 pub const VIDEO_THREAD_DIED: &str =
     "对方电脑的 uulan 视频线程意外退出了：再连一次试试；一直这样的话，在对方电脑上「关于 › 导出日志」，把日志发给开发者";
 
-pub const BAD_HELLO: &str = "对方电脑没看懂这边发的连接请求：两边的 uulan 版本可能不一致，请都更新到最新版";
-
-pub const HOST_OFF: &str = "对方电脑上的 uulan 关掉了「允许被控」：在那台电脑的「本机」页打开它";
-
 /// The system service takes connections only while the app runs (service.rs).
 pub const APP_NOT_RUNNING: &str = "对方电脑上的 uulan 没有在运行（退出了或被结束了）：在那台电脑上打开 uulan 后再连";
-
-pub fn version_mismatch(viewer: u16) -> String {
-    format!(
-        "两边的 uulan 版本不一致，连不上（对方电脑是协议 v{}，这边是 v{viewer}）：请把两台设备上的 uulan 都更新到最新版",
-        crate::proto::VERSION
-    )
-}
 
 fn hex(code: HRESULT) -> String {
     format!("0x{:08X}", code.0 as u32)

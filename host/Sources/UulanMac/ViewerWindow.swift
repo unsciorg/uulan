@@ -6,19 +6,12 @@ import QuartzCore
 import UniformTypeIdentifiers
 import UulanAppleCore
 
-/// Mac keyboard -> PC Set-1 scancodes (the inverse of KeyMap, which the host side uses).
+/// Mac keyboard -> PC Set-1 scancodes (crates/core/src/keymap.rs).
 enum ViewerKeys {
-    static let toScancode: [UInt16: UInt16] = {
-        var m: [UInt16: UInt16] = [:]
-        for (sc, kc) in KeyMap.table where m[kc] == nil || sc < m[kc]! { m[kc] = sc }
-        // Keys the PC side has twice: what the key on a Mac keyboard means.
-        m[0x69] = 0xE037   // F13 sits where Print Screen is
-        m[0x6B] = 0x46     // F14 -> Scroll Lock
-        m[0x71] = 0xE11D   // F15 -> Pause
-        m[0x72] = 0xE052   // Help -> Insert
-        m[0x47] = 0x45     // keypad Clear -> Num Lock
-        return m
-    }()
+    static func scancode(_ keyCode: UInt16) -> UInt16? {
+        let sc = uulan_key_from_mac(keyCode)
+        return sc == 0 ? nil : sc
+    }
 
     /// Device-dependent modifier bits (NX_DEVICE*KEYMASK) by keycode: tells press from release
     /// in flagsChanged.
@@ -976,14 +969,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 // Caps Lock reports each toggle once: a tap toggles it on the host too.
                 sendKey(0x3A, down: true)
                 sendKey(0x3A, down: false)
-            } else if let bit = ViewerKeys.modifierBits[e.keyCode], let sc = ViewerKeys.toScancode[e.keyCode] {
+            } else if let bit = ViewerKeys.modifierBits[e.keyCode], let sc = ViewerKeys.scancode(e.keyCode) {
                 sendKey(sc, down: e.modifierFlags.rawValue & bit != 0)
             }
             return true
         case .keyDown:
             if hotkey(e) { return true }
             if session.info.fileClipBidir {
-                if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.toScancode[e.keyCode],
+                if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.scancode(e.keyCode),
                    session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) {
                     // Flush any brand-new local copy before forwarding the paste key so T_CLIPBOARD
                     // precedes T_KEY on the wire without intercepting Cmd+V / Ctrl+V.
@@ -995,11 +988,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             } else if swallowed.contains(e.keyCode) || pasteFiles(e) {
                 return true
             }
-            if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: true, isRepeat: e.isARepeat) }
+            if let sc = ViewerKeys.scancode(e.keyCode) { sendKey(sc, down: true, isRepeat: e.isARepeat) }
             return true
         case .keyUp:
             if swallowed.remove(e.keyCode) != nil { return true }
-            if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: false) }
+            if let sc = ViewerKeys.scancode(e.keyCode) { sendKey(sc, down: false) }
             return true
         default:
             return false
@@ -1068,7 +1061,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// The host's paste key (⌘V, or Ctrl+V on Windows) while files copied on this Mac are on the
     /// pasteboard: they go over and are pasted there, and the key stays here.
     private func pasteFiles(_ e: NSEvent) -> Bool {
-        guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.toScancode[e.keyCode] else { return false }
+        guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.scancode(e.keyCode) else { return false }
         guard session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) else { return false }
         let pb = NSPasteboard.general
         // Files copied on the host: the host pastes them itself.

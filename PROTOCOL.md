@@ -17,8 +17,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略），再可选 u32 stream（视频流能力：bit3 (`CAP_REGIONS`) HEVC 局部更新，bit4 (`CAP_TIERS`) 七档图集；带它时前面两段可选尾部也要写上，没有就填 0；旧被控端忽略） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit10 `CAP_HEVC_REGIONS` 能发 HEVC 局部更新），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、没开 4:4:4、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
@@ -118,7 +118,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x50 VIDEO_HELLO | C→H | u32 token（HelloAck 里的会话 token；连接必须来自当前会话的控制端 IP） |
 | 0x50 VIDEO_HELLO | H→C | u8 status（0 ok，1 没有这个会话） |
 | 0x51 VIDEO_READY | C→H | 空：控制端解码器/渲染器就绪，通知被控端切换到 TCP 视频通道并立刻发关键帧 |
-| 0x52 VIDEO_FRAME | H→C | u8 flags（bit0=关键帧）, u32 frame_id, u64 capture_us（被控端时钟）, 完整 Annex-B 帧字节；帧长度上限 16 MiB |
+| 0x52 VIDEO_FRAME | H→C | u8 flags（bit0=关键帧，bit2=局部更新区域包）, u32 frame_id, u64 capture_us（被控端时钟）, 完整 Annex-B 帧字节；帧长度上限 16 MiB |
 
 - 兼容：旧被控端不认识 `VIDEO_HELLO` 会直接关闭该连接，控制端捕获后自动回退 UDP 视频。
 - 防延迟堆积：被控端限制 `SO_SNDBUF`（1 MiB）并使用有界应用队列；链路慢导致积压（≥ 3 帧或等待 > 100 ms）时，优先跳到队列中的新关键帧，否则丢弃积压旧 P 帧并请求新关键帧，同时向码控报告拥塞。
@@ -130,7 +130,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现） |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现） |
 | 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
 | 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
@@ -210,3 +210,17 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 - HEVC 或更大的分辨率：普通实时会话，每编一帧立刻 `CompleteFrames` 冲出（否则会缓冲约 46 ms）。
   4K 下硬件 H.264 编码比 HEVC 慢得多，所以客户端"自动"编码在 4K 时选 HEVC。
 - 4:4:4 模式（协商 `F_CHROMA_444`）：在双方硬件支持的前提下使用 8-bit 4:4:4 编码（Mac 为 `HEVC_Main444_AutoLevel`，Windows NVENC 为 `AYUV` HEVC/H.264 4:4:4）；客户端「自动」编码在开启 4:4:4 时也会优先选 HEVC，任一方不支持时自动回退 4:2:0。
+
+## HEVC 局部更新（UHR2）
+
+双方在 Hello / HelloAck 的 stream 里协商好以后，被控端每次采集只发变化的部分。控制端维护一块画布：不带 bit2 的视频帧是整幅画面，解码后替换画布；带 bit2 的帧是区域包，按下面的格式改画布。
+
+区域包：18 字节头 `"UHR2" | u32 base（基于哪一帧：控制端画布必须正停在这一帧，否则丢弃并请求关键帧；帧号 = base + 1）| u16 w | u16 h（画面大小，必须和当前流一致）| u16 n_moves | u16 n_copies | u8 route | u8 flags`，然后 (n_moves + n_copies) × 12 字节的矩形 `u16 src_x, u16 src_y, u16 x, u16 y, u16 w, u16 h`，最后是载荷。
+
+- 先做移动（前 n_moves 个）：从应用这个包之前的画布复制，用于窗口拖动、滚动，不编码。
+- 再做复制（后 n_copies 个），来源看 route：2 只有移动，没有载荷；3 图集，载荷是一个 HEVC Annex B 访问单元，来源是解出来的图集画面；4 整幅遮罩，载荷是整幅大小的 HEVC 访问单元（和整幅画面同一路流），只贴列出的块（来源坐标等于目标坐标）；5 内联，载荷是 LZ4 块压缩的一行原始 NV12 像素（整包不超过 4 KB），用于光标闪烁、打字这类很小的变化。
+- flags：bit0 图集这一帧是 IDR（不影响画布），bit1..3 图集档位 1..7，对应 256×192、512×384、768×512、1024×768、1536×1024、2048×1536、2560×2048。每个档位是一路独立的 HEVC 流，控制端最多留 3 路解码器（最近最少用的先关），被控端同样最多开 3 路，新开的一路从 IDR 开始；一个整幅 IDR 之后各路图集都从 IDR 重新开始。
+- 矩形坐标按 8 像素对齐（贴边的除外），目标区域互不重叠；格式不对、帧号接不上、解码失败时控制端丢弃并请求关键帧。
+- 被控端（Mac）：图集按固定 QP 编码（这些块只发一次，以后不再补画质），从 24 起，输出超过流码率时调高；图集只参考上一帧（DPB 2）。
+- 被控端（Mac）不保证一直发区域包：它按实测码率比较区域包和整幅画面，哪个省用哪个（开头先发整幅画面），所以局部更新的带宽不会超过普通 HEVC。控制端不用管，整幅画面本来就是替换画布。
+

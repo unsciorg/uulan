@@ -22,3 +22,12 @@ d08533d test: Mac 自检在较旧的 Swift 上也能编译
 a77c013 ci: Mac 版用 Xcode 27.2 构建
 064f141 chore(release): 换成 PR #17 的改法
 e51fdf6 fix(desktop): 被控 Mac 的画面缩小后，控制端的鼠标指针不再偏大（@loosheng，#17）
+3eab262 feat(mobile): 手机控制 Windows 电脑时也能用「超级屏」
+3eab262 fix(windows): 在被控的 Windows 上点「断开」后立刻回到等待连接，不再等控制端关掉连接
+3eab262 refactor(desktop): Windows 和 Mac 被控端改用同一份代码，两边的功能和表现保持一致
+3eab262 refactor(windows): Windows 被控端的码率调节改用 Mac 版的做法，开始推流时的码率从 100 Mbit/s 提高到 400 Mbit/s
+9063b55 chore(release): 换成后面按薄适配层重新接入的改法（PR #22）
+906ae71 chore(release): PR #22 的整理提交
+ede3425 feat(windows): Windows 控制端可选「HEVC 局部更新」，被控端只发变化的区域，4K 高帧率更流畅（@EdwinHu-OvO，#22）
+752e984 feat(mac): Mac 被控端支持 HEVC 局部更新，只编码变化的区域，M4 上 4K 可达 110 帧以上（@EdwinHu-OvO，#22）
+f7b592d perf(desktop): 局部更新认得出重复文字的移动，代码、表格、网页滚动不再整片重发

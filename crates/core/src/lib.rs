@@ -3,13 +3,16 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod clip_watch;
 pub mod config;
+pub mod keymap;
 pub mod discovery;
 pub mod files;
 pub mod headless;
 pub mod net;
 pub mod placement;
 pub mod proto;
+pub mod regions;
 pub mod session;
 pub mod session_ui;
 pub mod update;

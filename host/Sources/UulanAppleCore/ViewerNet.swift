@@ -161,6 +161,8 @@ public struct ViewerInfo: Equatable, Sendable {
     public var displays: [RemoteDisplay] = []
     public var hostName = ""
     public var hostOS: UInt8 = P.osMac
+    /// What the host can do (CAP_* bits in crates/core/src/proto.rs; older hosts: by OS).
+    public var caps: UInt32 = 0
     /// The host's IPv4 address as connected to (the file connection goes there too).
     public var peerIP = ""
 
@@ -251,6 +253,10 @@ public struct UulanViewerFFI {
     public var privacy: (_ handle: OpaquePointer, _ mode: UInt8) -> Void
     /// 超级屏: displays dark, with a virtual monitor of this size (pixels, scale %) on a Windows host.
     public var superScreen: (_ handle: OpaquePointer, _ w: UInt16, _ h: UInt16, _ scale: UInt16) -> Void
+    /// 超级屏 size `index` of the shared list (uulan_mobile_super_screens; again: off): the note to show.
+    public var superScreenPick: (_ handle: OpaquePointer, _ index: Int) -> String = { _, _ in "" }
+    /// The index of the 超级屏 size that is on, or -1.
+    public var superScreenCurrent: (_ handle: OpaquePointer) -> Int = { _ in -1 }
     /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown).
     public var syncPrivacyImage: (_ handle: OpaquePointer) -> Void
     public var filePull: (_ handle: OpaquePointer) -> Void
@@ -350,83 +356,90 @@ public struct UulanViewerFFI {
         return String(cString: p)
     }
 
-    public static let macOSDefault = UulanViewerFFI(
-        connect: { json in
-            var err: UnsafeMutablePointer<CChar>?
-            guard let h = uulan_net_connect(json, &err) else {
-                return .failure(ViewerError(takeCString(err) ?? "连接失败"))
+    public static let macOSDefault: UulanViewerFFI = {
+        var ffi = UulanViewerFFI(
+            connect: { json in
+                var err: UnsafeMutablePointer<CChar>?
+                guard let h = uulan_net_connect(json, &err) else {
+                    return .failure(ViewerError(takeCString(err) ?? "连接失败"))
+                }
+                return .success(h)
+            },
+            info: { h in takeCString(uulan_net_info(h)) },
+            start: { h, ctx, onFrame, onEvent, onRelease in
+                uulan_net_start(h, ctx, onFrame, onEvent, onRelease)
+            },
+            close: { h in uulan_net_close(h) },
+            freeHandle: { h in uulan_net_free(h) },
+            key: { h, sc, down in uulan_net_key(h, sc, down) },
+            isPaste: { h, sc in uulan_net_is_paste(h, sc) },
+            mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
+            mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
+            mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
+            scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
+            releaseAll: { h in uulan_net_release_all(h) },
+            clipboard: { h, text in uulan_net_clipboard(h, text) },
+            clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
+            withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
+            viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
+            visible: { h, vis in uulan_net_visible(h, vis) },
+            privacy: { h, mode in uulan_net_privacy_mode(h, mode) },
+            superScreen: { h, w, hgt, scale in uulan_net_super_screen(h, w, hgt, scale) },
+            syncPrivacyImage: { h in uulan_net_sync_privacy_image(h) },
+            filePull: { h in uulan_net_file_pull(h) },
+            requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
+            stats: { h in
+                var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
+                uulan_net_stats(h, &frames, &bytes, &rtt)
+                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt, videoTcp: uulan_net_video_tcp(h))
+            },
+            audioFormat: { h in
+                var rate: UInt32 = 0, ch: UInt16 = 0
+                return uulan_net_audio_format(h, &rate, &ch) ? (Int(rate), Int(ch)) : nil
+            },
+            audioPop: { h, out, n, prebufferMs in
+                uulan_net_audio_pop(h, out, n, prebufferMs)
+            },
+            clipDecode: { bytes in
+                bytes.withUnsafeBufferPointer { buf in
+                    takeCString(uulan_clip_decode(buf.baseAddress, buf.count))
+                }
+            },
+            offerViewerFiles: { viewerId, json in
+                takeCString(uulan_viewer_offer_files(viewerId, json))
+            },
+            clearViewerFiles: { viewerId in
+                uulan_viewer_clear_files(viewerId)
+            },
+            connectViewerFileLink: { viewerId, host, port, token in
+                var err: UnsafeMutablePointer<CChar>?
+                guard uulan_viewer_file_connect(viewerId, host, port, token, &err) else {
+                    return .failure(ViewerError(takeCString(err) ?? "无法建立文件连接"))
+                }
+                return .success(())
+            },
+            closeViewerFileLink: { viewerId in
+                uulan_viewer_file_close(viewerId)
+            },
+            fetchViewerClip: { viewerId, clip in
+                takeCString(uulan_files_fetch(viewerId, clip))
+            },
+            listViewerClip: { viewerId, clip in
+                takeCString(uulan_files_list_clip(viewerId, clip))
+            },
+            fetchHostClip: { token, clip in
+                takeCString(uulan_host_files_fetch(token, clip))
+            },
+            listHostClip: { token, clip in
+                takeCString(uulan_host_files_list(token, clip))
             }
-            return .success(h)
-        },
-        info: { h in takeCString(uulan_net_info(h)) },
-        start: { h, ctx, onFrame, onEvent, onRelease in
-            uulan_net_start(h, ctx, onFrame, onEvent, onRelease)
-        },
-        close: { h in uulan_net_close(h) },
-        freeHandle: { h in uulan_net_free(h) },
-        key: { h, sc, down in uulan_net_key(h, sc, down) },
-        isPaste: { h, sc in uulan_net_is_paste(h, sc) },
-        mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
-        mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
-        mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
-        scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
-        releaseAll: { h in uulan_net_release_all(h) },
-        clipboard: { h, text in uulan_net_clipboard(h, text) },
-        clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
-        withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
-        viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
-        visible: { h, vis in uulan_net_visible(h, vis) },
-        privacy: { h, mode in uulan_net_privacy_mode(h, mode) },
-        superScreen: { h, w, hgt, scale in uulan_net_super_screen(h, w, hgt, scale) },
-        syncPrivacyImage: { h in uulan_net_sync_privacy_image(h) },
-        filePull: { h in uulan_net_file_pull(h) },
-        requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
-        stats: { h in
-            var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
-            uulan_net_stats(h, &frames, &bytes, &rtt)
-            return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt, videoTcp: uulan_net_video_tcp(h))
-        },
-        audioFormat: { h in
-            var rate: UInt32 = 0, ch: UInt16 = 0
-            return uulan_net_audio_format(h, &rate, &ch) ? (Int(rate), Int(ch)) : nil
-        },
-        audioPop: { h, out, n, prebufferMs in
-            uulan_net_audio_pop(h, out, n, prebufferMs)
-        },
-        clipDecode: { bytes in
-            bytes.withUnsafeBufferPointer { buf in
-                takeCString(uulan_clip_decode(buf.baseAddress, buf.count))
-            }
-        },
-        offerViewerFiles: { viewerId, json in
-            takeCString(uulan_viewer_offer_files(viewerId, json))
-        },
-        clearViewerFiles: { viewerId in
-            uulan_viewer_clear_files(viewerId)
-        },
-        connectViewerFileLink: { viewerId, host, port, token in
-            var err: UnsafeMutablePointer<CChar>?
-            guard uulan_viewer_file_connect(viewerId, host, port, token, &err) else {
-                return .failure(ViewerError(takeCString(err) ?? "无法建立文件连接"))
-            }
-            return .success(())
-        },
-        closeViewerFileLink: { viewerId in
-            uulan_viewer_file_close(viewerId)
-        },
-        fetchViewerClip: { viewerId, clip in
-            takeCString(uulan_files_fetch(viewerId, clip))
-        },
-        listViewerClip: { viewerId, clip in
-            takeCString(uulan_files_list_clip(viewerId, clip))
-        },
-        fetchHostClip: { token, clip in
-            takeCString(uulan_host_files_fetch(token, clip))
-        },
-        listHostClip: { token, clip in
-            takeCString(uulan_host_files_list(token, clip))
+        )
+        ffi.superScreenPick = { h, index in
+            takeCString(uulan_net_super_screen_pick(h, UInt32(max(index, 0)))) ?? ""
         }
-    )
+        ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
+        return ffi
+    }()
     #endif
 
     public static var shared: UulanViewerFFI = {
@@ -619,6 +632,7 @@ public final class ViewerSession {
         }
         info.hostName = o["host_name"] as? String ?? ""
         info.hostOS = UInt8(truncatingIfNeeded: int("host_os"))
+        info.caps = UInt32(truncatingIfNeeded: int("caps"))
         info.peerIP = o["peer_ip"] as? String ?? ""
         return ViewerSession(params: p, info: info, handle: handle, tcpFd: Int32(truncatingIfNeeded: int("tcp_fd")), ffi: ffi)
     }
@@ -801,6 +815,12 @@ public final class ViewerSession {
 
     /// 超级屏: displays dark, with a virtual monitor of this size (pixels, scale %) on a Windows host.
     public func superScreen(_ width: UInt16, _ height: UInt16, scale: UInt16) { ffi.superScreen(h, width, height, scale) }
+
+    /// 超级屏 size `index` (picked again: off), through the shared state in Rust: the note to show.
+    public func superScreen(pick index: Int) -> String { ffi.superScreenPick(h, index) }
+
+    /// The index of the 超级屏 size that is on, or -1.
+    public var superScreenCurrent: Int { ffi.superScreenCurrent(h) }
 
     /// Syncs the viewer's saved privacy-screen picture to the host right away.
     public func syncPrivacyImage() { ffi.syncPrivacyImage(h) }

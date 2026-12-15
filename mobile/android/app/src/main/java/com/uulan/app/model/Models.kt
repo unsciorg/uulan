@@ -453,7 +453,11 @@ data class SessionInfo(
     val hostName: String,
     val hostOs: Int,
     val peerIp: String,
+    /** What the host can do (UulanNative.CAP_*); the shared Rust code fills it in for older hosts. */
+    val caps: Int = 0,
 ) {
+    fun can(cap: Int): Boolean = (caps and cap) != 0
+
     val codecLabel: String
         get() {
             val base = if (hevc) "HEVC" else "H.264"
@@ -485,6 +489,7 @@ data class SessionInfo(
                 hostName = obj.optString("host_name", ""),
                 hostOs = obj.optInt("host_os", 0),
                 peerIp = obj.optString("peer_ip", ""),
+                caps = obj.optLong("caps", 0L).toInt(),
             )
         }
     }

@@ -39,11 +39,3 @@ enum ViewerReason {
         }
     }
 }
-
-/// A host port couldn't be opened (shown on the 本机 page): `errno` in words.
-func bindFailed(_ proto: String, port: UInt16, errno e: Int32) -> HostError {
-    if e == EADDRINUSE {
-        return .socket("\(proto) 端口 \(port) 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」")
-    }
-    return .socket("\(proto) 端口 \(port) 打不开：\(String(cString: strerror(e)))（errno \(e)）")
-}

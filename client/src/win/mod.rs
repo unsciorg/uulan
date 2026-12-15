@@ -13,6 +13,7 @@ pub(crate) mod d3d11va;
 mod decode_test;
 mod decoder;
 mod hevc;
+mod regions;
 pub(crate) mod instance;
 mod renderer;
 pub(crate) mod shell;
@@ -616,6 +617,8 @@ pub struct Stream {
     pub frames: Receiver<Frame>,
     pub video: (u32, u32),
     pub hevc: bool,
+    /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
+    pub regions: bool,
     pub fps: u32,
     pub stats: Arc<Stats>,
     pub input: Arc<InputSender>,
@@ -701,6 +704,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     };
     if !params.hevc {
         params.chroma_444 = false;
+        params.regions = false;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
     let client = match crate::net::connect(&req.addr, req.port, &params) {
@@ -845,6 +849,8 @@ struct FrameTiming {
 struct Current {
     s: Stream,
     decoder: decoder::Decoder,
+    /// Region updates: the canvas and the atlas decoders.
+    canvas: Option<(regions::Canvas, regions::Regions)>,
     last_id: Option<u32>,
     errors: u32,
     /// Dropped a backlog or hit a decode error: wait for the next keyframe.
@@ -855,6 +861,10 @@ struct Current {
 
 impl Current {
     fn flush_decoder(&mut self) {
+        if let Some((canvas, r)) = &mut self.canvas {
+            canvas.invalidate();
+            r.invalidate();
+        }
         self.decoder.flush();
         self.pending.clear();
         self.last_id = None;
@@ -874,6 +884,25 @@ impl Current {
         }
         self.pending.pop_front().map(|(_, t)| t).unwrap_or(fallback)
     }
+}
+
+/// The stream's decoder; for region updates D3D11VA (pictures out in order, one per frame) and
+/// the canvas they are composed on.
+fn open_decoder(
+    renderer: &renderer::Renderer,
+    hevc: bool,
+    regions: bool,
+    (w, h): (u32, u32),
+    fps: u32,
+) -> Result<(decoder::Decoder, Option<(regions::Canvas, regions::Regions)>)> {
+    if !regions {
+        return Ok((decoder::Decoder::new(&renderer.device, hevc, w, h, fps)?, None));
+    }
+    let d = decoder::Decoder::open(&renderer.device, true, w, h, fps, decoder::Backend::D3d11va)
+        .context("HEVC 局部更新需要 D3D11VA 硬件解码")?;
+    let canvas = regions::Canvas::new(&renderer.device)?;
+    let r = regions::Regions::new(&renderer.device, (w, h), fps)?;
+    Ok((d, Some((canvas, r))))
 }
 
 fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
@@ -903,9 +932,8 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         while let Ok(s) = streams.try_recv() {
             drop(cur.take());
             renderer.invalidate_inputs();
-            log_crumb(&format!("decoder_new_start {}x{}@{} hevc={}", s.video.0, s.video.1, s.fps, s.hevc));
-            let decoder = decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
-                .map_err(|e| decoder_error(e, s.hevc))?;
+            log_crumb(&format!("decoder_new_start {}x{}@{} hevc={} regions={}", s.video.0, s.video.1, s.fps, s.hevc, s.regions));
+            let (decoder, canvas) = open_decoder(&renderer, s.hevc, s.regions, s.video, s.fps).map_err(|e| decoder_error(e, s.hevc))?;
             log_crumb(&format!("decoder_new_ok {}", decoder.name));
             *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
             s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);
@@ -918,6 +946,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             cur = Some(Current {
                 s,
                 decoder,
+                canvas,
                 last_id: None,
                 errors: 0,
                 skip_until_key: false,
@@ -1015,9 +1044,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
                     log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
-                    let d = decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?;
+                    let (d, canvas) = open_decoder(&renderer, c.s.hevc, c.s.regions, (w, h), c.s.fps)?;
                     *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
+                    c.canvas = canvas;
                     c.s.video = (w, h);
                     video = (w, h);
                     shared.stream_size.store((w as u64) << 32 | h as u64, Relaxed);
@@ -1043,6 +1073,42 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 let decode_start = now_us();
                 c.s.stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
                 let timing = FrameTiming { id: f.id, capture_us: f.capture_us };
+                if let Some((canvas, r)) = &mut c.canvas {
+                    // A region packet: composed on the canvas, nothing comes out of the decoder later.
+                    let result = if f.region {
+                        r.apply(canvas, &mut c.decoder, &f.data, f.id)
+                    } else {
+                        if f.key {
+                            r.invalidate();
+                        }
+                        c.decoder.decode(&f.data, f.id).and_then(|d| {
+                            canvas.video(&d.context("no picture for a plain frame")?, video, f.id)
+                        })
+                    };
+                    match result {
+                        Ok(d) => {
+                            c.s.stats.record_decode(now_us().saturating_sub(decode_start));
+                            if !first_decode_logged {
+                                first_decode_logged = true;
+                                log_crumb(&format!("first_decode frame_id={}", f.id));
+                            }
+                            newest = Some((d, timing));
+                            c.errors = 0;
+                        }
+                        Err(e) => {
+                            c.errors += 1;
+                            log_crumb(&format!("region frame {} (region={} key={}) rejected: {e:#}", f.id, f.region, f.key));
+                            c.flush_decoder();
+                            c.skip_until_key = true;
+                            newest = None;
+                            c.s.input.request_keyframe_throttled();
+                            if c.errors > 30 {
+                                return Err(e.context("decoder keeps failing"));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let sample_time = (f.id as i64) * 10_000;
                 c.pending.push_back((sample_time, timing));
                 while c.pending.len() > 32 {

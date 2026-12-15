@@ -257,6 +257,30 @@ pub unsafe extern "C" fn uulan_mobile_config_save(json: *const c_char) -> bool {
     mobile_config_save_impl(&str_arg(json))
 }
 
+// ---- keys (uulan_core::keymap): every platform's key codes -> PC Set-1 scancodes; 0 = none ----
+
+/// A USB HID keyboard usage (iOS `UIKeyboardHIDUsage`).
+#[no_mangle]
+pub extern "C" fn uulan_key_from_hid(usage: u16) -> u16 {
+    uulan_core::keymap::from_hid(usage).unwrap_or(0)
+}
+
+/// A macOS virtual key code (a key on this Mac's keyboard).
+#[no_mangle]
+pub extern "C" fn uulan_key_from_mac(keycode: u16) -> u16 {
+    uulan_core::keymap::from_mac(keycode).unwrap_or(0)
+}
+
+/// A character typed on a soft keyboard (US layout); `shift` says whether it needs Shift.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_key_for_char(ch: u32, shift: *mut bool) -> u16 {
+    let Some((sc, sh)) = char::from_u32(ch).and_then(uulan_core::keymap::for_char) else { return 0 };
+    if !shift.is_null() {
+        *shift = sh;
+    }
+    sc
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn uulan_mobile_combos(host_os: u8) -> *mut c_char {
     c_string(&session_ui::combos_json(host_os).to_string())
@@ -370,6 +394,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
+        regions: false,
     };
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]
@@ -432,6 +457,7 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "displays": displays,
         "host_name": i.host_name,
         "host_os": i.host_os,
+        "caps": i.caps,
         "peer_ip": i.addr.ip().to_string(),
         "tcp_fd": s.tcp_fd,
     })
@@ -762,6 +788,65 @@ pub unsafe extern "C" fn uulan_net_super_screen(h: *const NetSession, w: u16, hg
         drop(p);
         (*h).input.privacy(uulan_core::proto::PRIVACY_MODE_DISPLAYS_OFF, Some(screen));
     }
+}
+
+/// 超级屏's sizes (uulan_core::session::SUPER_SCREENS), as JSON [{index, label, width, height,
+/// scale}]; 0 × 0 is this viewer's own screen.
+pub(crate) fn super_screens_json() -> String {
+    let all: Vec<_> = uulan_core::session::SUPER_SCREENS
+        .iter()
+        .enumerate()
+        .map(|(k, (label, size))| {
+            let (w, h, scale) = size.unwrap_or((0, 0, 0));
+            serde_json::json!({"index": k, "label": label, "width": w, "height": h, "scale": scale})
+        })
+        .collect();
+    serde_json::Value::Array(all).to_string()
+}
+
+/// 超级屏 size `k` picked: on with that size, or off when it is already on with it. What to tell
+/// the user meanwhile.
+pub(crate) fn super_screen_pick(s: &NetSession, k: usize) -> &'static str {
+    let Some(&(_, size)) = uulan_core::session::SUPER_SCREENS.get(k) else { return "" };
+    let mut p = s.privacy.lock().unwrap();
+    let (mode, note) = p.super_screen(size);
+    let screen = p.screen;
+    drop(p);
+    s.input.privacy(mode, screen);
+    note
+}
+
+/// The 超级屏 size that is on, or -1.
+pub(crate) fn super_screen_current(s: &NetSession) -> i32 {
+    let p = s.privacy.lock().unwrap();
+    if !p.dark() {
+        return -1;
+    }
+    uulan_core::session::SUPER_SCREENS.iter().position(|(_, size)| *size == p.screen).map_or(-1, |k| k as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn uulan_mobile_super_screens() -> *mut c_char {
+    c_string(&super_screens_json())
+}
+
+/// Picks 超级屏 size `index` of uulan_mobile_super_screens (again: off). Returns the note to show
+/// (free with uulan_free_string).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_super_screen_pick(h: *const NetSession, index: u32) -> *mut c_char {
+    if h.is_null() {
+        return c_string("");
+    }
+    c_string(super_screen_pick(&*h, index as usize))
+}
+
+/// The index of the 超级屏 size that is on, or -1.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_super_screen_current(h: *const NetSession) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    super_screen_current(&*h)
 }
 
 #[no_mangle]
@@ -1414,6 +1499,14 @@ mod tests {
         assert_eq!(mac_combos[0]["index"], 0);
         assert_eq!(mac_combos[0]["keys"], "⌘⌥Esc");
 
+        let sizes: Value = serde_json::from_str(&take_c_str(uulan_mobile_super_screens())).unwrap();
+        assert_eq!(sizes.as_array().unwrap().len(), uulan_core::session::SUPER_SCREENS.len());
+        assert_eq!((sizes[0]["width"].as_u64(), sizes[3]["width"].as_u64()), (Some(0), Some(3840)));
+        assert_eq!(uulan_key_from_hid(0x04), 0x1E);
+        assert_eq!(uulan_key_from_mac(0x00), 0x1E);
+        let mut shift = false;
+        assert_eq!((unsafe { uulan_key_for_char('A' as u32, &mut shift) }, shift), (0x1E, true));
+        assert_eq!(unsafe { uulan_key_for_char('中' as u32, std::ptr::null_mut()) }, 0);
         let win_combos: Value = serde_json::from_str(&take_c_str(unsafe { uulan_mobile_combos(OS_WINDOWS) })).unwrap();
         assert!(!win_combos.as_array().unwrap().is_empty());
         assert_eq!(win_combos[0]["keys"], "Win");

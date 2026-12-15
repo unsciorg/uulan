@@ -49,6 +49,18 @@ object UulanNative {
     const val PRIVACY_MODE_COVER = 1
     const val PRIVACY_MODE_DISPLAYS_OFF = 2
 
+    /** SessionInfo.caps: what the host can do (crates/core/src/proto.rs CAP_*). */
+    const val CAP_PRIVACY_COVER = 1 shl 0
+    const val CAP_PRIVACY_DISPLAYS_OFF = 1 shl 1
+    const val CAP_SUPER_SCREEN = 1 shl 2
+    const val CAP_PRIVACY_IMAGE = 1 shl 3
+    const val CAP_SECURE_DESKTOP = 1 shl 4
+    const val CAP_SMALL_PACKETS = 1 shl 5
+    const val CAP_FILE_PULL = 1 shl 6
+    const val CAP_VIRTUAL_DISPLAY = 1 shl 7
+    const val CAP_INPUT_BLOCKED = 1 shl 8
+    const val CAP_STREAM_RESIZE = 1 shl 9
+
     const val BUTTON_LEFT = 0
     const val BUTTON_RIGHT = 1
     const val BUTTON_MIDDLE = 2
@@ -64,6 +76,12 @@ object UulanNative {
     @JvmStatic external fun configSave(json: String): Boolean
 
     @JvmStatic external fun combos(hostOs: Int): String
+
+    /** An Android KEYCODE_* -> PC Set-1 scancode, 0 if none (crates/core/src/keymap.rs). */
+    @JvmStatic external fun keyFromAndroid(keyCode: Int): Int
+
+    /** A typed character -> its scancode, with 0x10000 set when it needs Shift; 0 if none. */
+    @JvmStatic external fun keyForChar(ch: Int): Int
 
     @JvmStatic external fun streamOptions(): String
 
@@ -127,6 +145,15 @@ object UulanNative {
 
     /** PRIVACY_MODE_*; the answer is EV_PRIVACY (a = state, data = what to tell the user). */
     @JvmStatic external fun netPrivacyMode(handle: Long, mode: Int)
+
+    /** 超级屏's sizes: JSON [{index, label, width, height, scale}] (0 x 0: this phone's screen). */
+    @JvmStatic external fun superScreens(): String
+
+    /** Picks 超级屏 size [index] (picked again: off); returns the note to show. */
+    @JvmStatic external fun netSuperScreen(handle: Long, index: Int): String
+
+    /** The index of the 超级屏 size that is on, or -1. */
+    @JvmStatic external fun netSuperScreenCurrent(handle: Long): Int
 
     /** Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown). */
     @JvmStatic external fun netSyncPrivacyImage(handle: Long)

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/ui", "crates/mobile-ffi", "client"]
+members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "client"]
 
 [profile.release]
 opt-level = 3

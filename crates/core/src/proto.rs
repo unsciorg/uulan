@@ -6,9 +6,11 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
-/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each.
+/// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
+/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
+pub const VIDEO_F_REGION: u8 = 1 << 2;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -115,6 +117,15 @@ pub const STREAM_TARGETS_SCHEMA: u8 = 1;
 pub const TELEM_F_CLOCK_VALID: u8 = 1 << 0;
 pub const TELEM_F_VSYNC: u8 = 1 << 1;
 pub const TELEM_F_TEARING: u8 = 1 << 2;
+/// StreamTargets reason: why the host changed its frame rate / bitrate.
+pub const REASON_INIT: u8 = 0;
+pub const REASON_ENCODE: u8 = 1;
+pub const REASON_DECODE: u8 = 2;
+pub const REASON_NETWORK: u8 = 3;
+pub const REASON_PROBE: u8 = 4;
+pub const REASON_ROLLBACK: u8 = 5;
+/// Frame rate while the viewer's window is minimized (T_VISIBILITY 0).
+pub const HIDDEN_FPS: u32 = 10;
 
 // File connection: a second TCP connection to the control port whose first message is
 // FILE_HELLO (u32 session token) instead of T_HELLO. Same framing; both directions carry
@@ -221,6 +232,48 @@ pub const DEFAULT_PORT: u16 = 47800;
 /// replies (absent = macOS, from hosts that predate it).
 pub const OS_MAC: u8 = 0;
 pub const OS_WINDOWS: u8 = 1;
+
+// Host capabilities: a u32 after the OS byte in HelloAck. The viewer offers a feature when the
+// host has its bit, never by asking which OS the host runs. Hosts that predate the field are
+// given `legacy_caps(host_os)`.
+/// T_PRIVACY mode COVER: windows over the host's screens.
+pub const CAP_PRIVACY_COVER: u32 = 1 << 0;
+/// T_PRIVACY mode DISPLAYS_OFF: the host's screens go dark.
+pub const CAP_PRIVACY_DISPLAYS_OFF: u32 = 1 << 1;
+/// DISPLAYS_OFF with the viewer's screen trailer: a virtual display the viewer's size (超级屏).
+pub const CAP_SUPER_SCREEN: u32 = 1 << 2;
+/// T_PRIVACY_IMAGE: a picture on the cover.
+pub const CAP_PRIVACY_IMAGE: u32 = 1 << 3;
+/// T_SECURE_DESKTOP: the host says when the lock screen / an elevation prompt is up.
+pub const CAP_SECURE_DESKTOP: u32 = 1 << 4;
+/// T_SMALL_PACKETS.
+pub const CAP_SMALL_PACKETS: u32 = 1 << 5;
+/// T_FILE_PULL: fetch what is copied on the host.
+pub const CAP_FILE_PULL: u32 = 1 << 6;
+/// The host streams a virtual display when it has none of its own.
+pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 7;
+/// T_INPUT_BLOCKED: the host says when an elevated window ignores injected input.
+pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
+/// T_VIEWPORT: the stream follows the viewer's window size.
+pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
+/// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
+pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+
+/// What a host that sends no capability field can do.
+pub fn legacy_caps(host_os: u8) -> u32 {
+    let common = CAP_PRIVACY_COVER
+        | CAP_PRIVACY_DISPLAYS_OFF
+        | CAP_PRIVACY_IMAGE
+        | CAP_SMALL_PACKETS
+        | CAP_FILE_PULL
+        | CAP_VIRTUAL_DISPLAY
+        | CAP_STREAM_RESIZE;
+    if host_os == OS_WINDOWS {
+        common | CAP_SUPER_SCREEN | CAP_SECURE_DESKTOP | CAP_INPUT_BLOCKED
+    } else {
+        common
+    }
+}
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);

@@ -28,10 +28,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastSubmittedPts: CMTime = .invalid
     private var displayHz: Int = 60
     private var activeFps: Int = 60
-    /// When > 0, phase-preserving monotonic accumulator paces frames to avoid 144 Hz -> 72 fps
-    /// cadence collapse (for targetFps strictly between displayHz/2 and displayHz) or as fallback.
+    /// When > 0, frames are paced here to this interval (SCK at the display's rate) to avoid the
+    /// 144 Hz -> 72 fps cadence collapse (targetFps strictly between displayHz/2 and displayHz),
+    /// or as fallback.
     private var pacingIntervalUs: UInt64 = 0
-    private var nextDueUs: UInt64 = 0
+    /// Fractional pacing: a token bucket (frames allowed now) and when it was last topped up.
+    private var paceTokens = 0.0
+    private var paceLastUs: UInt64 = 0
     private var sessionEpoch: UInt64 = 0
     private var reemitScheduled = false
     /// The display being captured, to start again on after the stream stops (a display that
@@ -184,7 +187,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             activeFps = clampedFps
             pixelFormat = fmt
             pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
-            nextDueUs = 0
+            paceLastUs = 0
             lastPixelBuffer = nil
             lastFrameArrivalUs = 0
             lastSubmittedPts = .invalid
@@ -254,7 +257,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.activeFps = clamped
             if useFractional {
                 self.pacingIntervalUs = desiredPacing
-                self.nextDueUs = 0
+                self.paceLastUs = 0
             }
             self.lock.unlock()
             guard let s = s, let cfg = self.streamConfig, !already else { return }
@@ -270,13 +273,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 if self.activeFps == clamped {
                     if let err = err {
                         self.pacingIntervalUs = 1_000_000 / UInt64(clamped)
-                        self.nextDueUs = 0
+                        self.paceLastUs = 0
                         self.lock.unlock()
                         log("capture: updateConfiguration(@\(clamped)fps) failed (\(err.localizedDescription)), using fractional pacing fallback")
                         return
                     } else if !useFractional {
                         self.pacingIntervalUs = 0
-                        self.nextDueUs = 0
+                        self.paceLastUs = 0
                     }
                 }
                 self.lock.unlock()
@@ -368,7 +371,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         lastFrameArrivalUs = 0
         lastSubmittedPts = .invalid
         pacingIntervalUs = 0
-        nextDueUs = 0
+        paceLastUs = 0
         reemitScheduled = false
         lock.unlock()
         configQueue.sync {
@@ -410,17 +413,19 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         lock.lock()
         if pacingIntervalUs > 0 {
-            // 500 us jitter tolerance prevents 144 Hz vblank drops at 90/100/120 fps where
-            // exact vblank multiples have only 0.5-1.7 us nominal margin.
-            if nextDueUs > 0 && arrivalUs &+ 500 < nextDueUs {
+            // One frame per interval on average, up to two in a row: a refresh the screen skipped
+            // (content slower than the display, e.g. 100 Hz on 144 Hz) leaves its share to the
+            // next frames instead of a fixed schedule dropping them too. 500 us jitter tolerance:
+            // exact 144 Hz vblank multiples have only 0.5-1.7 us of margin at 90/100/120 fps.
+            let interval = Double(pacingIntervalUs)
+            let refill = paceLastUs == 0 ? 2 : Double(arrivalUs &- paceLastUs) / interval
+            paceTokens = min(2, paceTokens + refill)
+            paceLastUs = arrivalUs
+            if paceTokens < 1 - 500 / interval {
                 lock.unlock()
                 return
             }
-            if nextDueUs == 0 || arrivalUs > nextDueUs &+ pacingIntervalUs {
-                nextDueUs = arrivalUs &+ pacingIntervalUs
-            } else {
-                nextDueUs &+= pacingIntervalUs
-            }
+            paceTokens -= 1
         }
         lastPixelBuffer = pb
         lastFrameArrivalUs = arrivalUs
@@ -571,7 +576,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = s
         displayHz = hz
         pacingIntervalUs = fractional ? 1_000_000 / UInt64(fps) : 0
-        nextDueUs = 0
+        paceLastUs = 0
         lastPixelBuffer = nil
         lastFrameArrivalUs = 0
         lock.unlock()

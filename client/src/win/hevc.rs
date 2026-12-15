@@ -1221,7 +1221,8 @@ impl Dpb {
 
     /// Adds the just-decoded picture (marked as a short-term reference).
     pub fn push(&mut self, surface: usize, poc: i32) -> Result<()> {
-        if self.refs.len() >= 15 {
+        // A DPB holds at most 16 pictures (sps_max_dec_pic_buffering_minus1 <= 15), this one included.
+        if self.refs.len() >= 16 {
             bail!("too many reference pictures");
         }
         self.refs.push(RefPic { surface, poc, long_term: false });

@@ -41,6 +41,12 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
     let mut audio_last = 0u64;
+    let mut regions = RegionLog::new(client.info.regions, o.dump.as_deref(), (client.info.width, client.info.height))?;
+    // Test hook: UULAN_TEST_KEYFRAME_AT=SECONDS[,SECONDS…] asks for a keyframe then (pictures to
+    // check a region stream's canvas against).
+    let mut keyframe_at: Vec<u64> = std::env::var("UULAN_TEST_KEYFRAME_AT")
+        .map(|v| v.split(',').rev().filter_map(|s| s.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let mut ended = None;
     loop {
         if o.seconds.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
@@ -212,6 +218,11 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 client.input.viewport(w, h);
             }
         }
+        if keyframe_at.last().is_some_and(|&s| started.elapsed() >= Duration::from_secs(s)) {
+            keyframe_at.pop();
+            eprintln!("asking for a keyframe");
+            client.input.request_keyframe_throttled();
+        }
         match client.frames.recv_timeout(Duration::from_millis(50)) {
             Ok(f) => {
                 let ps = client.stats.pending_size.load(Relaxed);
@@ -225,8 +236,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     client.stats.record_end_to_end(now_us().saturating_sub(c));
                 }
                 client.stats.record_rendered();
-                if let Some(d) = dump.as_mut() {
-                    d.write_all(&f.data)?;
+                let full = regions.frame(&f)?;
+                if let (Some(d), Some(au)) = (dump.as_mut(), full) {
+                    d.write_all(au)?;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -282,6 +294,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     }
     if ctl.is_none() {
         eprintln!("received {total_frames} frames ({keyframes} keyframes)");
+        if regions.on {
+            eprintln!("regions: {}", regions.summary());
+        }
     }
     Ok(ended)
 }
@@ -337,3 +352,106 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     }
     end
 }
+
+/// HEVC region packets received: packets and bytes per route; with --dump, the full-size stream
+/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc`, and `DUMP.idx` lists every frame
+/// (`id plain|region route key full# atlas WxH atlas# header-hex`) so the canvas can be rebuilt.
+struct RegionLog {
+    on: bool,
+    size: (u32, u32),
+    packets: [(u64, u64); 6],
+    dump: Option<String>,
+    idx: Option<std::io::BufWriter<std::fs::File>>,
+    atlases: std::collections::HashMap<(u16, u16), (std::io::BufWriter<std::fs::File>, u64)>,
+    full: u64,
+}
+
+impl RegionLog {
+    fn new(on: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
+        let idx = match dump {
+            Some(d) if on => Some(std::io::BufWriter::new(std::fs::File::create(format!("{d}.idx"))?)),
+            _ => None,
+        };
+        Ok(RegionLog {
+            on,
+            size,
+            packets: [(0, 0); 6],
+            dump: dump.map(str::to_string),
+            idx,
+            atlases: Default::default(),
+            full: 0,
+        })
+    }
+
+    /// The access unit of the full-size stream in `f`, if any.
+    fn frame<'a>(&mut self, f: &'a crate::net::Frame) -> Result<Option<&'a [u8]>> {
+        use crate::regions::{Route, Update};
+        if !f.region {
+            self.packets[0].0 += 1;
+            self.packets[0].1 += f.data.len() as u64;
+            if let Some(i) = self.idx.as_mut() {
+                writeln!(i, "{} plain 0 {} {} - - -", f.id, f.key as u8, self.full)?;
+            }
+            self.full += 1;
+            return Ok(Some(&f.data));
+        }
+        let Some(u) = Update::decode(&f.data, self.size, f.id) else {
+            eprintln!("bad region packet {}", f.id);
+            return Ok(None);
+        };
+        let route = u.plan.route;
+        let r = (route as usize).min(5);
+        self.packets[r].0 += 1;
+        self.packets[r].1 += f.data.len() as u64;
+        // An inline packet's payload (raw blocks, at most 4 KB) is needed to rebuild the canvas.
+        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - u.data.len()] };
+        let hex: String = header.iter().map(|b| format!("{b:02x}")).collect();
+        let (mut full, mut atlas, mut atlas_n) = ("-".to_string(), "-".to_string(), "-".to_string());
+        let mut out = None;
+        match route {
+            Route::Masked => {
+                full = self.full.to_string();
+                self.full += 1;
+                out = Some(u.data);
+            }
+            Route::Atlas => {
+                if let (Some(d), Some((w, h))) = (&self.dump, u.plan.dimensions(self.size.0 as u16, self.size.1 as u16)) {
+                    let e = match self.atlases.entry((w, h)) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
+                            v.insert((std::io::BufWriter::new(file), 0))
+                        }
+                    };
+                    e.0.write_all(u.data)?;
+                    atlas = format!("{w}x{h}");
+                    atlas_n = e.1.to_string();
+                    e.1 += 1;
+                }
+            }
+            _ => {}
+        }
+        if let Some(i) = self.idx.as_mut() {
+            writeln!(i, "{} region {} {} {full} {atlas} {atlas_n} {hex}", f.id, route as u8, u.intra as u8)?;
+        }
+        Ok(out)
+    }
+
+    fn summary(&mut self) -> String {
+        for (f, _) in self.atlases.values_mut() {
+            let _ = f.flush();
+        }
+        if let Some(i) = self.idx.as_mut() {
+            let _ = i.flush();
+        }
+        const NAMES: [&str; 6] = ["full", "still", "moves", "atlas", "masked", "inline"];
+        NAMES
+            .iter()
+            .zip(self.packets)
+            .filter(|(_, (n, _))| *n > 0)
+            .map(|(name, (n, b))| format!("{name} {n} ({:.1} MB)", b as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+

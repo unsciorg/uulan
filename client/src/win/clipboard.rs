@@ -250,33 +250,6 @@ pub fn set_image(hwnd: HWND, png: &[u8]) -> Result<u32, String> {
     }
 }
 
-/// What to do about copied files (crate::wetype).
-pub enum Copied {
-    /// Files like any.
-    Files,
-    /// The picture synced last, as a file: not news. Put back (Some) as the picture.
-    PutBack(Option<Vec<u8>>),
-    /// A picture (PNG), to be synced as one.
-    Picture(Vec<u8>),
-}
-
-pub fn look_at_files(paths: &[std::path::PathBuf], last: &mut crate::wetype::LastPicture) -> Copied {
-    use crate::wetype::{picture_file, Look, Seen};
-    let max = crate::files::MAX_CLIP_IMAGE;
-    let Some(p) = picture_file(paths) else { return Copied::Files };
-    let small = std::fs::metadata(p).is_ok_and(|m| m.len() <= max);
-    let Some(file) = small.then(|| std::fs::read(p).ok()).flatten() else { return Copied::Files };
-    let look = |b: &[u8]| unsafe { wic::decode_bgra(b) }.ok().and_then(|(w, h, px)| Look::new(w, h, &px));
-    match last.seen(&file, look) {
-        Seen::Again(png) => Copied::PutBack(png),
-        Seen::New if file.starts_with(b"\x89PNG") => Copied::Picture(file),
-        Seen::New => match unsafe { wic::encode_png(&file) } {
-            Ok(png) if png.len() as u64 <= max => Copied::Picture(png),
-            _ => Copied::Files,
-        },
-    }
-}
-
 /// The clipboard must be open.
 unsafe fn global_bytes(format: u32, max: usize) -> Option<Vec<u8>> {
     let h = GetClipboardData(format).ok()?;

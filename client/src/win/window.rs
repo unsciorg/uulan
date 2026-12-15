@@ -194,11 +194,9 @@ struct Ui {
     local_shelf: Arc<crate::files::Shelf>,
     /// Clipboard sequence number of the last local file copy announced in the current session.
     announced_file_seq: Cell<Option<u32>>,
-    /// True when the last clipboard announcement sent to the host was a non-empty file clip.
-    announced_files: Cell<bool>,
     latest_local_clip_id: Cell<u32>,
-    /// The picture synced last (see crate::wetype).
-    last_picture: RefCell<crate::wetype::LastPicture>,
+    /// What a local copy announces (crate::clip_watch).
+    watch: RefCell<crate::clip_watch::ClipWatch>,
     /// 4:4:4 failed to decode or show on this PC: stream 4:2:0 for the rest of this window.
     no_444: Cell<bool>,
     /// Virtual file clipboard owner for files copied on the host.
@@ -476,9 +474,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             clip_listening: Cell::new(false),
             local_shelf: Arc::new(crate::files::Shelf::default()),
             announced_file_seq: Cell::new(None),
-            announced_files: Cell::new(false),
             latest_local_clip_id: Cell::new(0),
-            last_picture: Default::default(),
+            watch: RefCell::new(crate::clip_watch::ClipWatch::new(false)),
             no_444: Cell::new(false),
             ole_clip,
             clip_notices,
@@ -710,6 +707,7 @@ impl Ui {
             frames,
             video: (info.width, info.height),
             hevc: info.hevc,
+            regions: info.regions,
             fps: info.fps,
             stats: stats.clone(),
             input: input.clone(),
@@ -721,7 +719,8 @@ impl Ui {
             self.clip_seq.set(clipboard::sequence());
         }
         self.announced_file_seq.set(None);
-        self.announced_files.set(false);
+        self.watch.borrow_mut().set_files(info.clipboard && info.file_clip_bidir);
+        self.watch.borrow_mut().reset();
         self.local_shelf.clear();
         self.video.set((info.width, info.height));
         {
@@ -763,7 +762,7 @@ impl Ui {
         self.ole_clip.withdraw();
         self.local_shelf.clear();
         self.announced_file_seq.set(None);
-        self.announced_files.set(false);
+        self.watch.borrow_mut().reset();
         self.latest_local_clip_id.set(0);
         super::browse::close();
         *self.shared.audio.lock().unwrap() = None;
@@ -786,6 +785,7 @@ impl Ui {
         }
         if !params.hevc {
             params.chroma_444 = false;
+        params.regions = false;
         }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
@@ -952,11 +952,10 @@ impl Ui {
                     self.host_clip_gen.set(self.host_clip_gen.get() + 1);
                     self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
                     self.ole_clip.invalidate();
-                    self.last_picture.borrow_mut().other_copied();
+                    self.watch.borrow_mut().remote_text();
                     if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
                         self.clip_seq.set(seq);
                         self.announced_file_seq.set(None);
-                        self.announced_files.set(false);
                     }
                 }
                 Event::ClipboardFiles(clip) => self.on_host_copied(clip),
@@ -1075,7 +1074,7 @@ impl Ui {
                 PasteStart::Closed => self.set_notice("文件传输连接已断开"),
             },
             FileJob::Announce(clip) => {
-                if clip.id == self.latest_local_clip_id.get() && self.announced_files.get() {
+                if clip.id == self.latest_local_clip_id.get() && self.watch.borrow().announced() {
                     if let Some(i) = self.input() {
                         i.clipboard_files(&clip);
                     }
@@ -1163,10 +1162,9 @@ impl Ui {
         self.ole_clip.invalidate();
         match clipboard::set_image(self.hwnd, &png) {
             Ok(seq) => {
-                self.last_picture.borrow_mut().copied(&png);
+                self.watch.borrow_mut().remote_picture(&png);
                 self.clip_seq.set(seq);
                 self.announced_file_seq.set(None);
-                self.announced_files.set(false);
                 super::log_crumb(&format!("picture copied on the host: on the clipboard ({} bytes)", png.len()));
             }
             Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
@@ -1275,7 +1273,6 @@ impl Ui {
             clip.id
         ));
         self.announced_file_seq.set(Some(seq));
-        self.announced_files.set(true);
         self.latest_local_clip_id.set(clip.id);
         self.file_job(FileJob::Announce(clip));
     }
@@ -1307,23 +1304,33 @@ impl Ui {
         }
     }
 
-    /// Files are on this PC's clipboard: announced, unless it is a picture that 微信输入法 made a
-    /// file (crate::wetype).
+    /// Files are on this PC's clipboard.
     fn local_files_copied(&self, paths: Vec<PathBuf>, seq: u32) {
-        let picture = clipboard::look_at_files(&paths, &mut self.last_picture.borrow_mut());
-        match picture {
-            clipboard::Copied::Files => {
-                self.last_picture.borrow_mut().other_copied();
-                self.announce_local_files(paths, seq);
-            }
-            clipboard::Copied::Picture(png) => {
-                if !self.announce_local_picture(&png, seq) {
-                    self.announce_local_files(paths, seq);
+        self.announced_file_seq.set(Some(seq)); // not looked at again when focused
+        let todo = self.watch.borrow_mut().changed(crate::clip_watch::Copy::Files(paths));
+        self.local_copied(todo, seq);
+    }
+
+    /// Does what crate::clip_watch says about a copy here.
+    fn local_copied(&self, todo: crate::clip_watch::Do, seq: u32) {
+        use crate::clip_watch::Do;
+        match todo {
+            Do::Nothing => {}
+            Do::Text(text) => {
+                self.announced_file_seq.set(None);
+                if let Some(input) = self.input() {
+                    input.clipboard(&text);
                 }
             }
-            clipboard::Copied::PutBack(png) => {
-                self.announced_file_seq.set(Some(seq)); // not looked at again when focused
-                let Some(png) = png else { return };
+            Do::Files(paths) => self.announce_local_files(paths, seq),
+            Do::Picture(png) => {
+                let Some(clip) = self.local_shelf.offer_image(&png) else { return };
+                super::log_crumb(&format!("local clip picture: {} bytes, clip {}, seq={seq}", png.len(), clip.id));
+                self.announced_file_seq.set(Some(seq));
+                self.latest_local_clip_id.set(clip.id);
+                self.file_job(FileJob::Announce(clip));
+            }
+            Do::PutBack(png) => {
                 self.ole_clip.invalidate();
                 match clipboard::set_image(self.hwnd, &png) {
                     Ok(seq) => {
@@ -1333,22 +1340,18 @@ impl Ui {
                     Err(e) => super::log_crumb(&format!("微信输入法 made the picture a file: {e}")),
                 }
             }
+            Do::Withdraw => {
+                self.announced_file_seq.set(None);
+                self.local_shelf.clear();
+                if let Some(input) = self.input() {
+                    input.clipboard_files(&crate::files::ClipFiles::empty());
+                }
+            }
         }
     }
 
-    /// A picture copied on this PC; false when it can't be synced.
-    fn announce_local_picture(&self, png: &[u8], seq: u32) -> bool {
-        self.last_picture.borrow_mut().copied(png);
-        let Some(clip) = self.local_shelf.offer_image(png) else { return false };
-        super::log_crumb(&format!("local clip picture: {} bytes, clip {}, seq={seq}", png.len(), clip.id));
-        self.announced_file_seq.set(Some(seq));
-        self.announced_files.set(true);
-        self.latest_local_clip_id.set(clip.id);
-        self.file_job(FileJob::Announce(clip));
-        true
-    }
-
     fn on_clipboard_update(&self) {
+        use crate::clip_watch::Copy;
         if super::clipfiles::is_writing() {
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_CLIP_RETRY, 10, None);
@@ -1357,57 +1360,42 @@ impl Ui {
         }
         let seq = clipboard::sequence();
         if super::clipfiles::is_our_seq(seq) {
-            self.last_picture.borrow_mut().other_copied(); // files copied on the host
+            self.watch.borrow_mut().remote_files(); // files copied on the host
             return;
         }
         if seq == self.clip_seq.get() {
             return; // our own write
         }
         self.clip_seq.set(seq);
-        let (clip_on, bidir) = self
-            .conn
-            .borrow()
-            .as_ref()
-            .map_or((false, false), |c| (c.info.clipboard, c.info.file_clip_bidir));
-        let enabled = clip_on && self.req.borrow().settings.clipboard;
-        if !enabled {
+        let clip_on = self.conn.borrow().as_ref().is_some_and(|c| c.info.clipboard);
+        if !clip_on || !self.req.borrow().settings.clipboard {
             return;
         }
-        if bidir && clipboard::has_files() {
-            let paths = shell::clipboard_files();
-            if !paths.is_empty() {
-                self.local_files_copied(paths, seq);
-                return;
-            }
+        let files = self.watch.borrow().files();
+        let paths = match files && clipboard::has_files() {
+            true => shell::clipboard_files(),
+            false => Vec::new(),
+        };
+        if !paths.is_empty() {
+            self.local_files_copied(paths, seq);
+            return;
         }
-        if let (Some(text), Some(input)) = (clipboard::get_text(self.hwnd), self.input()) {
-            if !text.is_empty() {
-                self.last_picture.borrow_mut().other_copied();
-                self.announced_file_seq.set(None);
-                self.announced_files.set(false);
-                input.clipboard(&text);
-                return;
-            }
-        }
-        if bidir && clipboard::has_image() {
+        let copy = if let Some(text) = clipboard::get_text(self.hwnd).filter(|t| !t.is_empty()) {
+            Copy::Text(text)
+        } else if files && clipboard::has_image() {
             match clipboard::get_image(self.hwnd, crate::files::MAX_CLIP_IMAGE as usize) {
-                Ok(Some(png)) => {
-                    if self.announce_local_picture(&png, seq) {
-                        return;
-                    }
+                Ok(Some(png)) => Copy::Picture(png),
+                Ok(None) => Copy::Other,
+                Err(e) => {
+                    super::log_crumb(&format!("local clip picture not synced: {e}"));
+                    Copy::Other
                 }
-                Ok(None) => {}
-                Err(e) => super::log_crumb(&format!("local clip picture not synced: {e}")),
             }
-        }
-        self.last_picture.borrow_mut().other_copied();
-        if bidir && self.announced_files.replace(false) {
-            self.announced_file_seq.set(None);
-            self.local_shelf.clear();
-            if let Some(input) = self.input() {
-                input.clipboard_files(&crate::files::ClipFiles::empty());
-            }
-        }
+        } else {
+            Copy::Other
+        };
+        let todo = self.watch.borrow_mut().changed(copy);
+        self.local_copied(todo, seq);
     }
 
     // ---- geometry, cursor, mouse ------------------------------------------------

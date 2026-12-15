@@ -3,9 +3,11 @@
 
 #[cfg(test)]
 mod viewer_files_test;
+mod clip;
+mod host;
 
 use uulan_core::config::{Config, Settings};
-use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
+use uulan_core::files::{self, ClipFiles, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -35,10 +37,6 @@ extern "C" {
     fn ls_autostart() -> i32;
     fn ls_set_autostart(on: bool) -> *mut c_char;
     fn ls_open_permission_settings(kind: i32);
-    fn ls_host_start(port: u16, password: *const c_char, cb: EventCb, ctx: *mut c_void) -> *mut c_char;
-    fn ls_host_stop();
-    fn ls_host_disconnect();
-    fn ls_host_set_password(password: *const c_char);
     fn ls_viewer_open(json: *const c_char, cb: EventCb, ctx: *mut c_void) -> u64;
     fn ls_viewer_close(id: u64);
     fn ls_viewer_command(id: u64, cmd: *const c_char);
@@ -49,7 +47,6 @@ extern "C" {
     fn ls_viewer_send_combo(id: u64, scancodes_json: *const c_char);
     fn ls_viewer_offer_files(id: u64, clip_json: *const c_char);
     fn ls_viewer_withdraw_files(id: u64);
-    fn ls_host_paste_files(paths_json: *const c_char);
 }
 
 /// Takes ownership of a string returned by the Swift side.
@@ -141,235 +138,9 @@ fn diagnostics() -> uulan_ui::Diagnostics {
 
 struct MacHost;
 
-/// Where host status events go; replaced on every start.
-static HOST_STATUS: Mutex<Option<Box<dyn Fn(Option<String>) + Send + Sync>>> = Mutex::new(None);
-
-/// The current viewer's file connection to this Mac: (session token, link).
-static HOST_FILES: Mutex<Option<(u32, FileLink)>> = Mutex::new(None);
-
-/// Files copied on this Mac, for the viewer to paste (Swift announces them, see below).
-static HOST_SHELF: std::sync::LazyLock<Arc<ClipShelf>> = std::sync::LazyLock::new(|| Arc::new(ClipShelf::default()));
-
-/// Swift (host session, off the main thread): files were copied on this Mac. Keeps them for the
-/// viewer and returns the Clipboard message to announce them (free with uulan_free_bytes, from
-/// uulan_mobile).
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: *mut usize) -> *mut u8 {
-    let v: Value = serde_json::from_slice(CStr::from_ptr(paths_json).to_bytes()).unwrap_or(Value::Null);
-    let paths: Vec<PathBuf> = v.as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-    let clip = if paths.is_empty() {
-        ClipFiles::empty()
-    } else {
-        let c = HOST_SHELF.offer(paths);
-        eprintln!("copied here: {} ({:?} files, {:?} bytes), clip {}", c.label(), c.files, c.total, c.id);
-        c
-    };
-    let b = clip.encode().into_boxed_slice();
-    *len = b.len();
-    Box::into_raw(b) as *mut u8
-}
-
-/// Swift (host session, off the main thread): a picture was copied on this Mac (`png`: PNG
-/// bytes). Keeps it for the viewer and returns the Clipboard message that announces it (free with
-/// uulan_free_bytes); null when it is too big to sync.
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_offer_image(png: *const u8, png_len: usize, len: *mut usize) -> *mut u8 {
-    if png.is_null() || png_len == 0 {
-        return std::ptr::null_mut();
-    }
-    let Some(clip) = HOST_SHELF.offer_image(std::slice::from_raw_parts(png, png_len)) else {
-        return std::ptr::null_mut();
-    };
-    eprintln!("copied here: a picture ({png_len} bytes), clip {}", clip.id);
-    let b = clip.encode().into_boxed_slice();
-    *len = b.len();
-    Box::into_raw(b) as *mut u8
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_clear_files() {
-    HOST_SHELF.clear();
-}
-
-fn host_file_link(token: u32) -> Option<FileLink> {
-    HOST_FILES.lock().unwrap().as_ref().filter(|(t, l)| *t == token && !l.is_closed()).map(|(_, l)| l.clone())
-}
-
-fn accept_host_file_conn(fd: i32, token: u32) -> bool {
-    use std::os::fd::FromRawFd;
-    if fd < 0 {
-        return false;
-    }
-    // Swift handed the socket over: it is ours to close from here on.
-    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-    // Test hook: UULAN_HOST_FILES_DIR=path receives there, without showing Finder.
-    let test_dir = std::env::var_os("UULAN_HOST_FILES_DIR").map(PathBuf::from);
-    let quiet = test_dir.is_some();
-    let ev: EventFn = Arc::new(move |e: FileEvent| {
-        if let Some(line) = e.log_line() {
-            eprintln!("{line}");
-        }
-        match e {
-            FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } if !quiet => {
-                if let Some(p) = items.first() {
-                    reveal(p);
-                }
-            }
-            // Files the viewer pasted (legacy fallback): onto the pasteboard, then ⌘V where the focus is.
-            FileEvent::Paste(items) => {
-                let j = cstr(&json!(items.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()).to_string());
-                unsafe { ls_host_paste_files(j.as_ptr()) };
-            }
-            _ => {}
-        }
-    });
-    let dest: files::DestFn = Arc::new(move |p| match (&test_dir, p) {
-        (Some(d), Purpose::Save) => d.clone(),
-        _ => files::default_dest(p),
-    });
-    match FileLink::accept(stream, dest, ev) {
-        Ok(link) => {
-            link.set_shelf(HOST_SHELF.clone());
-            link.set_browse(mac_browse());
-            if let Some((_, old)) = HOST_FILES.lock().unwrap().replace((token, link)) {
-                old.close();
-            }
-            true
-        }
-        Err(e) => {
-            eprintln!("files: {e:#}");
-            false
-        }
-    }
-}
-
-fn end_host_file_session(token: u32) {
-    let mut g = HOST_FILES.lock().unwrap();
-    if g.as_ref().is_some_and(|(t, _)| *t == token) {
-        if let Some((_, l)) = g.take() {
-            l.close();
-        }
-    }
-    HOST_SHELF.clear();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_file_accept(fd: i32, token: u32) -> bool {
-    accept_host_file_conn(fd, token)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_session_end(token: u32) {
-    end_host_file_session(token);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_files_list(token: u32, clip: u32) -> *mut c_char {
-    cstr(&uulan_mobile::list_clip_json(host_file_link(token), clip)).into_raw()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_files_fetch(token: u32, clip: u32) -> *mut c_char {
-    cstr(&uulan_mobile::fetch_clip_json(host_file_link(token), clip, "the viewer")).into_raw()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_files_cancel_recv(token: u32) -> bool {
-    host_file_link(token).is_some_and(|l| l.cancel(Dir::Recv))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
-    if text.is_null() {
-        return;
-    }
-    let s = CStr::from_ptr(text).to_string_lossy();
-    if let Some(l) = host_file_link(token) {
-        l.notice(&s);
-    }
-}
-
-/// What the viewer may browse on this Mac: home, Desktop, Documents, Downloads, then the volumes
-/// (the startup disk first).
-fn mac_browse() -> Arc<files::Browse> {
-    use files::EntryKind;
-    Arc::new(files::Browse::plain(|| {
-        let mut out = Vec::new();
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "个人".into());
-            out.extend(files::place(&name, &home, EntryKind::Place));
-            for (name, sub) in [("桌面", "Desktop"), ("文稿", "Documents"), ("下载", "Downloads")] {
-                out.extend(files::place(name, &home.join(sub), EntryKind::Place));
-            }
-        }
-        let mut vols: Vec<files::DirEntry> = std::fs::read_dir("/Volumes")
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                    .filter_map(|e| {
-                        let p = e.path();
-                        let root = std::fs::canonicalize(&p).ok().is_some_and(|c| c == std::path::Path::new("/"));
-                        files::place(&e.file_name().to_string_lossy(), if root { std::path::Path::new("/") } else { p.as_path() }, EntryKind::Drive)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        vols.sort_by(|a, b| (a.path != "/").cmp(&(b.path != "/")).then_with(|| files::natural_cmp(&a.name, &b.name)));
-        out.extend(vols);
-        out
-    }))
-}
-
 /// Shows `path` selected in Finder.
 fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
-}
-
-extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
-    let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).unwrap_or(Value::Null);
-    let token = v["token"].as_u64().unwrap_or(0) as u32;
-    match v["event"].as_str() {
-        Some("host_status") => {
-            if let Some(f) = HOST_STATUS.lock().unwrap().as_ref() {
-                f(v["peer"].as_str().map(str::to_string));
-            }
-        }
-        Some("file_conn") => {
-            if let Some(fd) = v["fd"].as_i64().filter(|&fd| fd >= 0) {
-                accept_host_file_conn(fd as i32, token);
-            }
-        }
-        Some("file_pull") => {
-            let paths: Vec<PathBuf> =
-                v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-            let own = v["viewers"].as_bool().unwrap_or(false);
-            // The viewer asks as soon as its file connection is answered, which can be just before
-            // it is in HOST_FILES: wait for it, off the main thread.
-            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                let link = loop {
-                    if let Some(l) = host_file_link(token) {
-                        break l;
-                    }
-                    if std::time::Instant::now() >= until {
-                        return eprintln!("file pull without a file connection");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                };
-                if own {
-                    link.notice("对方剪贴板里现在是你这台电脑刚复制的文件：要传给对方，直接在对方 Mac 里按 ⌘V 粘贴；要接收对方的文件，先在对方访达里选中它按 ⌘C");
-                } else if paths.is_empty() {
-                    link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
-                } else {
-                    link.send(paths);
-                }
-            });
-        }
-        Some("session_end") => {
-            end_host_file_session(token);
-        }
-        _ => {}
-    }
 }
 
 extern "C" {
@@ -398,25 +169,19 @@ impl HostBackend for MacHost {
     }
 
     fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
-        *HOST_STATUS.lock().unwrap() = Some(on_status);
-        let pw = cstr(password);
-        match take(unsafe { ls_host_start(port, pw.as_ptr(), host_event, std::ptr::null_mut()) }) {
-            None => Ok(()),
-            Some(e) => anyhow::bail!("无法开启被控端：{e}"),
-        }
+        host::start(port, password, on_status).map_err(|e| anyhow::anyhow!("无法开启被控端：{e:#}"))
     }
 
     fn stop(&self) {
-        unsafe { ls_host_stop() };
+        host::stop();
     }
 
     fn disconnect(&self) {
-        unsafe { ls_host_disconnect() };
+        host::disconnect();
     }
 
     fn set_password(&self, password: &str) {
-        let pw = cstr(password);
-        unsafe { ls_host_set_password(pw.as_ptr()) };
+        host::set_password(password);
     }
 
     fn permissions(&self) -> Vec<Permission> {
@@ -754,6 +519,7 @@ impl MacSession {
     ) {
         let host_name = v["host_name"].as_str().unwrap_or("").to_string();
         let host_os = v["host_os"].as_u64().unwrap_or(proto::OS_MAC as u64) as u8;
+        let caps = v["caps"].as_u64().filter(|&c| c != 0).map_or_else(|| proto::legacy_caps(host_os), |c| c as u32);
         let display_id = v["display_id"].as_u64().unwrap_or(0) as u32;
         let width = v["width"].as_u64().unwrap_or(0) as u32;
         let height = v["height"].as_u64().unwrap_or(0) as u32;
@@ -832,6 +598,7 @@ impl MacSession {
         self.stream = Some(session_ui::Stream {
             host_name,
             host_os,
+            caps,
             width,
             height,
             fps,
@@ -839,6 +606,7 @@ impl MacSession {
             hevc,
             chroma_444,
             video_tcp,
+            regions: false,
             display_id,
             displays,
             decoder: None,

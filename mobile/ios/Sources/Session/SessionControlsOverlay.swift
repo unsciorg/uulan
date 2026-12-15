@@ -874,24 +874,53 @@ struct SessionControlSidebar: View {
 
     private var advancedSection: some View {
         sidebarGroup("高级与状态") {
-            Toggle("隐私屏", isOn: Binding(
-                get: { viewModel.privacyState == P.privacyOn },
-                set: { _ in viewModel.togglePrivacy() }
-            ))
-            .disabled(!viewModel.privacySupported)
-            .font(.system(size: 13))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-
-            Toggle("熄屏", isOn: Binding(
-                get: { viewModel.privacyState == P.privacyDisplaysOff },
-                set: { _ in viewModel.toggleDisplaysOff() }
-            ))
-            .disabled(!viewModel.privacySupported)
-            .font(.system(size: 13))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-
+            if viewModel.can(P.capPrivacyCover) {
+                Toggle("隐私屏", isOn: Binding(
+                    get: { viewModel.privacyState == P.privacyOn },
+                    set: { _ in viewModel.togglePrivacy() }
+                ))
+                .disabled(!viewModel.privacySupported)
+                .font(.system(size: 13))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+            }
+            if viewModel.can(P.capDisplaysOff) {
+                Toggle("熄屏", isOn: Binding(
+                    get: { viewModel.privacyState == P.privacyDisplaysOff },
+                    set: { _ in viewModel.toggleDisplaysOff() }
+                ))
+                .disabled(!viewModel.privacySupported)
+                .font(.system(size: 13))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+            }
+            if viewModel.can(P.capSuperScreen), !MobileBridge.superScreenLabels.isEmpty {
+                Menu {
+                    ForEach(Array(MobileBridge.superScreenLabels.enumerated()), id: \.offset) { i, label in
+                        Button {
+                            viewModel.pickSuperScreen(i)
+                        } label: {
+                            if viewModel.superScreen == i {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text("超级屏")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text(viewModel.superScreen >= 0 ? "已开启" : "选择尺寸")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+            }
             if !viewModel.privacySupported {
                 Text("对方系统不支持隐私屏")
                     .font(.system(size: 11))
@@ -908,42 +937,44 @@ struct SessionControlSidebar: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
 
-            let hasPrivacyImg = viewModel.hasPrivacyImage
-            PhotosPicker(selection: $pickedPrivacyPhoto, matching: .images) {
-                HStack {
-                    Text("隐私屏图片")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text(hasPrivacyImg ? "更换图片" : "选择图片")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.accentColor)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-            }
-            .onChange(of: pickedPrivacyPhoto) { item in
-                guard let item else { return }
-                pickedPrivacyPhoto = nil
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        await MainActor.run { viewModel.setPrivacyImage(data) }
-                    }
-                }
-            }
-
-            if viewModel.hasPrivacyImage {
-                Button {
-                    viewModel.setPrivacyImage(nil)
-                } label: {
+            if viewModel.can(P.capPrivacyImage) {
+                let hasPrivacyImg = viewModel.hasPrivacyImage
+                PhotosPicker(selection: $pickedPrivacyPhoto, matching: .images) {
                     HStack {
-                        Text("恢复隐私屏黑屏")
+                        Text("隐私屏图片")
                             .font(.system(size: 13))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.white)
                         Spacer()
+                        Text(hasPrivacyImg ? "更换图片" : "选择图片")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.accentColor)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 6)
+                }
+                .onChange(of: pickedPrivacyPhoto) { item in
+                    guard let item else { return }
+                    pickedPrivacyPhoto = nil
+                    Task {
+                        if let data = try? await item.loadTransferable(type: Data.self) {
+                            await MainActor.run { viewModel.setPrivacyImage(data) }
+                        }
+                    }
+                }
+
+                if viewModel.hasPrivacyImage {
+                    Button {
+                        viewModel.setPrivacyImage(nil)
+                    } label: {
+                        HStack {
+                            Text("恢复隐私屏黑屏")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
                 }
             }
 
@@ -1029,8 +1060,10 @@ struct SessionControlSidebar: View {
             sidebarActionRow(title: "从对方下载…", icon: "folder") {
                 viewModel.openRemoteFilesBrowser()
             }
-            sidebarActionRow(title: "接收复制的文件", icon: "tray.and.arrow.down") {
-                viewModel.pullRemoteCopiedFiles()
+            if viewModel.can(P.capFilePull) {
+                sidebarActionRow(title: "接收复制的文件", icon: "tray.and.arrow.down") {
+                    viewModel.pullRemoteCopiedFiles()
+                }
             }
             if !viewModel.transferRows.isEmpty {
                 sidebarActionRow(title: "取消所有传输", icon: "xmark.circle") {

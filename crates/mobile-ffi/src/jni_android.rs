@@ -175,6 +175,22 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_configSave(
     mobile_config_save_impl(&s) as jboolean
 }
 
+/// An Android KEYCODE_* -> PC Set-1 scancode, 0 if none (uulan_core::keymap).
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_keyFromAndroid(_env: JNIEnv, _class: JClass, key_code: jint) -> jint {
+    uulan_core::keymap::from_android(key_code).map_or(0, jint::from)
+}
+
+/// A character typed on a soft keyboard -> its scancode, with 0x10000 set when it needs Shift;
+/// 0 if none.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_keyForChar(_env: JNIEnv, _class: JClass, ch: jint) -> jint {
+    match char::from_u32(ch as u32).and_then(uulan_core::keymap::for_char) {
+        Some((sc, shift)) => jint::from(sc) | if shift { 0x10000 } else { 0 },
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_combos<'a>(
     mut env: JNIEnv<'a>,
@@ -557,6 +573,29 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode
     if !ptr.is_null() {
         crate::privacy_ask(&*ptr, mode.clamp(0, 2) as u8);
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::super_screens_json())
+}
+
+/// Picks 超级屏 size `index` (again: off); returns the note to show.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netSuperScreen<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    handle: jlong,
+    index: jint,
+) -> jni::sys::jstring {
+    let note = session(handle).map_or("", |s| crate::super_screen_pick(&s, index.max(0) as usize));
+    new_jstring(&mut env, note)
+}
+
+/// The index of the 超级屏 size that is on, or -1.
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netSuperScreenCurrent(_env: JNIEnv, _class: JClass, handle: jlong) -> jint {
+    session(handle).map_or(-1, |s| crate::super_screen_current(&s))
 }
 
 #[no_mangle]

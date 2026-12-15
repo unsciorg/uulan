@@ -254,9 +254,11 @@ impl SessionRequest {
             p.width = w;
             p.height = h;
             if self.settings.codec == crate::config::CodecPref::Auto {
-                p.hevc = self.hevc_available && (self.settings.chroma_444 || w as u64 * h as u64 > 2560 * 1600);
+                p.hevc = self.hevc_available
+                    && (self.settings.chroma_444 || self.settings.regions() || w as u64 * h as u64 > 2560 * 1600);
             }
-            p.chroma_444 = self.settings.chroma_444 && p.hevc;
+            p.regions = self.settings.regions() && p.hevc;
+            p.chroma_444 = self.settings.chroma_444 && p.hevc && !p.regions;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;
@@ -419,6 +421,7 @@ mod tests {
             viewport: None,
             screen: None,
             video_transport: crate::config::VideoTransport::Auto,
+            regions: false,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

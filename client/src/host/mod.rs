@@ -4,7 +4,6 @@
 //! Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder -> paced UDP,
 //! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
 
-mod adapt;
 mod audio;
 mod capture;
 mod clipboard;
@@ -17,20 +16,18 @@ mod hdr;
 mod input;
 pub(crate) use input::self_elevated;
 mod nvenc;
+mod platform;
+mod qsv;
+mod qsv_sys;
 mod power;
 pub(crate) mod privacy;
 mod reason;
 pub mod service;
-mod session;
-mod tcp_video;
-mod udp;
 pub mod vdisplay;
 
 use crate::proto::*;
-use anyhow::{Context, Result};
-use session::Session;
+use anyhow::Result;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -92,90 +89,40 @@ fn open_log_named(name: &str) {
     }
 }
 
+/// The host: the shared engine (crates/host-core) on this PC's adapters (platform.rs).
 pub struct Server {
-    pub opts: HostOptions,
-    password: Mutex<String>,
-    pub name: String,
-    pub udp: Arc<udp::Udp>,
-    /// Off: new connections are refused and discovery stays silent (sockets stay bound, so
-    /// switching back on is instant).
-    enabled: Arc<AtomicBool>,
-    /// What a refused viewer is told (reason.rs).
-    off_reason: Mutex<&'static str>,
-    current: Mutex<Option<Arc<Session>>>,
-    on_status: Mutex<Option<Box<dyn Fn(Option<String>) + Send>>>,
+    core: Arc<uulan_host_core::Server>,
+}
+
+/// The current session in a line for the UI: "{ip} · {w}×{h} · {display}".
+fn status_text(s: &uulan_host_core::Status) -> String {
+    format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display)
 }
 
 impl Server {
-    /// A session whose password checked out becomes the active one; the old viewer gets Bye.
-    fn activate(&self, s: &Arc<Session>) {
-        let old = self.current.lock().unwrap().replace(s.clone());
-        if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, s)) {
-            old.stop("replaced by a new connection", BYE_REPLACED);
-        }
-    }
-
-    /// If the current session has 熄屏 on (real monitors off), or holds a virtual display with a
-    /// different spec than the incoming viewer, end it before the new session sets up its display.
-    fn release_before_display_setup(&self, want: vdisplay::Spec) {
-        let cur = self.current.lock().unwrap().clone();
-        if let Some(old) = cur.filter(|s| s.needs_release_for(want)) {
-            old.stop("replaced by a new connection", BYE_REPLACED);
-        }
-    }
-
-    fn finished(&self, s: &Arc<Session>) {
-        let mut cur = self.current.lock().unwrap();
-        if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, s)) {
-            *cur = None;
-            drop(cur);
-            self.status(None);
-        }
-    }
-
-    fn status(&self, s: Option<String>) {
-        if let Some(f) = self.on_status.lock().unwrap().as_ref() {
-            f(s);
-        }
-    }
-
-    pub fn password_matches(&self, pw: &[u8]) -> bool {
-        session::constant_time_eq(pw, self.password.lock().unwrap().as_bytes())
-    }
-
     /// Takes effect for the next connection.
     pub fn set_password(&self, pw: &str) {
-        *self.password.lock().unwrap() = pw.to_string();
+        self.core.set_password(pw);
     }
 
     pub fn set_on_status(&self, f: Box<dyn Fn(Option<String>) + Send>) {
-        *self.on_status.lock().unwrap() = Some(f);
+        let f = Mutex::new(f);
+        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(status_text)));
     }
 
     pub fn set_enabled(&self, on: bool) {
-        *self.off_reason.lock().unwrap() = reason::HOST_OFF;
-        self.enabled.store(on, Relaxed);
-        if !on {
-            self.disconnect();
-        }
-        log(format!("host {}", if on { "enabled" } else { "disabled" }));
+        self.core.set_enabled(on);
     }
 
     /// Takes new connections or not (refused ones are told `why_off`); the current session, if
     /// any, goes on.
     pub fn set_accepting(&self, on: bool, why_off: &'static str) {
-        *self.off_reason.lock().unwrap() = why_off;
-        if self.enabled.swap(on, Relaxed) != on {
-            log(format!("host {}", if on { "takes connections" } else { "refuses new connections" }));
-        }
+        self.core.set_accepting(on, why_off);
     }
 
     /// Disconnects the current viewer (from the host's UI).
     pub fn disconnect(&self) {
-        let cur = self.current.lock().unwrap().clone();
-        if let Some(s) = cur {
-            s.stop("disconnected on the host", BYE_CLOSED_ON_HOST);
-        }
+        self.core.disconnect();
     }
 }
 
@@ -436,51 +383,24 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
-    // Both ports before any thread starts: the system host tries again every 2 s while the app
-    // still has the port, and a UDP socket left behind by a failed try (its receive thread kept it
-    // open) took every viewer's packets from then on: connected, but black and 0 Mbit/s.
-    let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
-        .with_context(|| format!("TCP 端口 {} 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」", opts.port))?;
-    let udp = udp::Udp::bind(opts.port + 1)?;
-    udp.start();
+    uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
-    let enabled = Arc::new(AtomicBool::new(true));
-    let server = Arc::new(Server {
-        password: Mutex::new(opts.password.clone()),
-        name: name.clone(),
-        udp,
-        enabled: enabled.clone(),
-        off_reason: Mutex::new(reason::HOST_OFF),
-        current: Mutex::new(None),
-        on_status: Mutex::new(None),
-        opts,
-    });
-    let port = server.opts.port;
-    if let Err(e) = start_discovery(port + 2, port, name.clone(), enabled) {
-        log(format!("discovery responder: {e:#}"));
-    }
-    let s = server.clone();
-    std::thread::Builder::new().name("host-accept".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            if !s.enabled.load(Relaxed) {
-                // The viewer is told why instead of seeing the connection close.
-                let why = *s.off_reason.lock().unwrap();
-                let _ = std::thread::Builder::new()
-                    .name("host-refuse".into())
-                    .spawn(move || session::refuse_off(stream, why));
-                continue;
-            }
-            let s = s.clone();
-            let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream));
-        }
-    })?;
+    let core = uulan_host_core::Server::start(
+        Arc::new(platform::WinHost { name }),
+        uulan_host_core::Options {
+            port: opts.port,
+            password: opts.password.clone(),
+            max_fps: opts.max_fps,
+            max_kbps: opts.max_kbps,
+            // Every 500 ms interval and change, next to host.log (for tuning; 20 MiB × 3 at most).
+            telemetry_log: std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("uulan").join("telemetry.jsonl")),
+            ..Default::default()
+        },
+    )?;
+    let server = Arc::new(Server { core });
     let ds = displays::all();
     log(format!(
-        "uulan host \"{name}\" listening on TCP {port} / UDP {} (discovery {}), {} display(s): {}",
-        port + 1,
-        port + 2,
-        ds.len(),
+        "displays: {}",
         ds.iter().map(|d| format!("{} {}×{} [{}]", d.name, d.width(), d.height(), d.adapter)).collect::<Vec<_>>().join(", ")
     ));
     Ok(server)
@@ -730,31 +650,3 @@ fn windows_version() -> String {
     )
 }
 
-fn start_discovery(port: u16, tcp_port: u16, name: String, enabled: Arc<AtomicBool>) -> Result<()> {
-    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    let _ = s.set_reuse_address(true);
-    s.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())?;
-    let sock: std::net::UdpSocket = s.into();
-    std::thread::Builder::new().name("host-discovery".into()).spawn(move || {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-            let mut r = Reader::new(&buf[..n]);
-            if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
-                continue;
-            }
-            let mut w = Writer::with_capacity(256);
-            w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&name);
-            write_displays(&mut w, &displays::infos(&displays::all()));
-            // Trailer: this PC's IPv4 addresses and link kind (1 wired, 2 Wi-Fi), then the OS.
-            let links: Vec<_> = crate::discovery::local_links().into_iter().take(16).collect();
-            w.u8(links.len() as u8);
-            for (ip, kind) in links {
-                w.bytes(&ip.octets()).u8(kind);
-            }
-            w.u8(OS_WINDOWS);
-            let _ = sock.send_to(&w.0, from);
-        }
-    })?;
-    Ok(())
-}

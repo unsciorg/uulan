@@ -44,6 +44,8 @@ final class SessionViewModel: ObservableObject {
     @Published var coveredBottomPoints: CGFloat = 0
     @Published private(set) var privacyState: UInt8 = P.privacyOff
     @Published private(set) var privacySupported = true
+    /// 超级屏: the index into MobileBridge.superScreenLabels that is on, or -1.
+    @Published private(set) var superScreen = -1
     @Published var gameMode = false
     @Published var showVirtualMouse = false
     @Published var hasPrivacyImage: Bool = MobileBridge.hasPrivacyImage()
@@ -332,6 +334,7 @@ final class SessionViewModel: ObservableObject {
         case let .privacy(state, note):
             privacyState = state
             privacySupported = (state != P.privacyUnsupported)
+            superScreen = session.superScreenCurrent
             switch state {
             case P.privacyOn: privacyDesired = P.privacyModeCover
             case P.privacyDisplaysOff: privacyDesired = P.privacyModeDisplaysOff
@@ -669,6 +672,15 @@ final class SessionViewModel: ObservableObject {
         session.privacy(on ? P.privacyModeOff : P.privacyModeCover)
     }
 
+    /// What the host can do (P.cap*); the shared Rust code fills it in for older hosts.
+    func can(_ cap: UInt32) -> Bool { info.caps & cap != 0 }
+
+    /// 超级屏: the host's displays dark, with a virtual monitor of size `index` (again: off).
+    func pickSuperScreen(_ index: Int) {
+        let note = session.superScreen(pick: index)
+        if !note.isEmpty { showToast(note) }
+    }
+
     /// 熄屏: the host's displays go dark (or come back).
     func toggleDisplaysOff() {
         let on = privacyState == P.privacyDisplaysOff
@@ -760,7 +772,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func sendSoftCharacter(_ ch: Character) {
-        guard let (sc, needsShift) = UulanScancode.fromCharacter(ch) else {
+        guard let (sc, needsShift) = MobileBridge.scancode(for: ch) else {
             // Non-ASCII (e.g. Chinese IME committed text): sync via clipboard + paste fallback or direct clipboard notice.
             return
         }
@@ -778,7 +790,7 @@ final class SessionViewModel: ObservableObject {
 
     func sendCommittedText(_ text: String) {
         guard !text.isEmpty else { return }
-        if text.allSatisfy({ UulanScancode.fromCharacter($0) != nil }) {
+        if text.allSatisfy({ MobileBridge.scancode(for: $0) != nil }) {
             for ch in text {
                 sendSoftCharacter(ch)
             }

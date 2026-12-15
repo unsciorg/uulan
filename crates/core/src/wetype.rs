@@ -7,7 +7,7 @@
 //! So a single picture out of that folder is told from a copied file here. The one just copied or
 //! synced: not announced, and the picture is put back on the clipboard. (WeType doesn't sync the
 //! same picture twice in a row, so that settles.) Another one, say from the person's phone, is
-//! synced as a picture. The Mac's is `WeType` in Clipboard.swift.
+//! synced as a picture. Every platform asks crate::clip_watch, which uses this.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

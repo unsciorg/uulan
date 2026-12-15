@@ -332,6 +332,10 @@ enum MobileBridge {
         ffi.offerViewerImage = { viewerId, png in
             png.withUnsafeBufferPointer { takeString(uulan_viewer_offer_image(viewerId, $0.baseAddress, $0.count)) }
         }
+        ffi.superScreenPick = { h, index in
+            takeString(uulan_net_super_screen_pick(h, UInt32(max(index, 0)))) ?? ""
+        }
+        ffi.superScreenCurrent = { h in Int(uulan_net_super_screen_current(h)) }
         return ffi
     }
 
@@ -369,6 +373,29 @@ enum MobileBridge {
               let hosts = try? JSONDecoder().decode([DiscoveredHost].self, from: data)
         else { return [] }
         return hosts
+    }
+
+    /// 超级屏's sizes (labels), from the shared Rust list; the first is this device's own screen.
+    static let superScreenLabels: [String] = {
+        guard let raw = takeString(uulan_mobile_super_screens()),
+              let arr = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [[String: Any]]
+        else { return [] }
+        return arr.compactMap { $0["label"] as? String }
+    }()
+
+    /// A hardware key (USB HID usage, `UIKey.keyCode`) -> PC Set-1 scancode (crates/core/src/keymap.rs).
+    static func scancode(hidUsage: UInt16) -> UInt16? {
+        let sc = uulan_key_from_hid(hidUsage)
+        return sc == 0 ? nil : sc
+    }
+
+    /// A character typed on the soft keyboard -> (scancode, needs Shift), US layout.
+    static func scancode(for ch: Character) -> (scancode: UInt16, shift: Bool)? {
+        let scalars = ch == "\r\n" ? "\n".unicodeScalars : ch.unicodeScalars
+        guard scalars.count == 1, let u = scalars.first else { return nil }
+        var shift = false
+        let sc = uulan_key_for_char(u.value, &shift)
+        return sc == 0 ? nil : (sc, shift)
     }
 
     static func combos(hostOS: UInt8) -> [UulanRemoteCombo] {

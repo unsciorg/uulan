@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uulan.app.core.ActiveSessionState
 import com.uulan.app.core.SessionEngine
+import com.uulan.app.core.UulanNative
 import com.uulan.app.model.RemoteDirListing
 import com.uulan.app.model.RemoteFileEntry
 import kotlinx.coroutines.launch
@@ -198,22 +199,24 @@ fun RemoteFilesSheet(
                     },
                     onClick = { filePicker.launch(arrayOf("*/*")) },
                 )
-                BasicComponent(
-                    title = "接收对方复制的文件",
-                    summary = "拉取对方最近 Ctrl+C / ⌘C 复制的文件到${engine.downloadFolderLabel()}",
-                    startAction = {
-                        Icon(
-                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Copy),
-                            contentDescription = null,
-                            tint = MiuixTheme.colorScheme.primary,
-                            modifier = Modifier.padding(end = 14.dp).size(22.dp),
-                        )
-                    },
-                    onClick = {
-                        engine.pullRemoteClipboardFiles()
-                        onDismiss()
-                    },
-                )
+                if (session.info.can(UulanNative.CAP_FILE_PULL)) {
+                    BasicComponent(
+                        title = "接收对方复制的文件",
+                        summary = "拉取对方最近 Ctrl+C / ⌘C 复制的文件到${engine.downloadFolderLabel()}",
+                        startAction = {
+                            Icon(
+                                painter = rememberSymbolPainter(MiuixIcons.Symbol.Copy),
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp).size(22.dp),
+                            )
+                        },
+                        onClick = {
+                            engine.pullRemoteClipboardFiles()
+                            onDismiss()
+                        },
+                    )
+                }
             }
 
             if (session.info.clipboard) {

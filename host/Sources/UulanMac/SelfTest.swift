@@ -56,7 +56,6 @@ private final class SelfTest {
     private var passed = 0
     private var failed = 0
     private let lock = NSLock()
-    private var hostSession: Bool?
 
     init(seconds: Int) { self.seconds = seconds }
 
@@ -133,10 +132,7 @@ private final class SelfTest {
 
     private func ms(since t: UInt64) -> Int { Int((Clock.nowUs() &- t) / 1000) }
 
-    private var hostHasSession: Bool? {
-        lock.lock(); defer { lock.unlock() }
-        return hostSession
-    }
+    private var hostHasSession: Bool? { TestHost.hasSession }
 
     private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool,
                         clipboard: Bool = false, chroma444: Bool = false, videoTransport: String = "Auto") -> ViewerParams {
@@ -161,22 +157,13 @@ private final class SelfTest {
             check(false, "屏幕录制权限", "uulan.app 没有（系统设置 › 隐私与安全性 › 屏幕录制）")
             return finish()
         }
-        var opts = HostOptions()
-        opts.port = port
-        opts.telemetryLogPath = logDir + "/selftest-telemetry.jsonl"
-        unlink(opts.telemetryLogPath)
-        let host: MacHost
-        do {
-            host = try MacHost.start(opts: opts, password: password)
-        } catch {
-            check(false, "启动被控端", "\(error)")
+        let telemetryLog = logDir + "/selftest-telemetry.jsonl"
+        unlink(telemetryLog)
+        if let err = TestHost.start(port: port, password: password, telemetryLog: telemetryLog) {
+            check(false, "启动被控端", err)
             return finish()
         }
-        host.server.onStatus = { [weak self] s in
-            guard let self else { return }
-            lock.lock(); hostSession = s != nil; lock.unlock()
-        }
-        defer { host.server.shutdown() }
+        defer { TestHost.stop() }
 
         // Connection errors the user sees.
         do {
@@ -299,7 +286,7 @@ private final class SelfTest {
                 check(replaced && why.contains("顶替"), "被新连接顶替", replaced ? "旧会话收到「\(why)」" : "3 s 内旧会话没收到断开")
                 check(wait(5) { pb.read { $0.firstFrameUs != 0 } }, "新会话出画面")
                 // The host ends B.
-                host.server.disconnectCurrent()
+                TestHost.disconnect()
                 let ended = wait(3) { !pb.read { $0.closed }.isEmpty }
                 let why2 = pb.read { $0.closed.first } ?? ""
                 check(ended && why2.contains("被控端那边断开"), "被控端断开", ended ? "收到「\(why2)」" : "3 s 内没收到断开")
@@ -337,18 +324,18 @@ private final class SelfTest {
         check(freed, "会话对象释放", freed ? "3 个都释放了" : "还剩 \(alive()) 个")
 
         // Session D: bidirectional virtual file clipboard loopback (C->H and H->C).
-        runBidirFileClipTest(host: host, hevc: hevc)
+        runBidirFileClipTest(hevc: hevc)
 
         // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
-        runHevc444Test(host: host, hevc: hevc)
-        runTcpVideoTest(host: host, hevc: hevc)
+        runHevc444Test(hevc: hevc)
+        runTcpVideoTest(hevc: hevc)
 
-        host.server.shutdown()   // flushes the telemetry log
-        latency(opts.telemetryLogPath)
+        TestHost.stop()   // writes out the telemetry log
+        latency(telemetryLog)
         return finish()
     }
 
-    private func runHevc444Test(host _: MacHost, hevc: Bool) {
+    private func runHevc444Test(hevc: Bool) {
         guard hevc && hevc444Supported() else {
             note("HEVC 4:4:4：本机硬件不支持 HEVC 4:4:4，跳过")
             return
@@ -380,7 +367,7 @@ private final class SelfTest {
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
     }
 
-    private func runTcpVideoTest(host _: MacHost, hevc: Bool) {
+    private func runTcpVideoTest(hevc: Bool) {
         var e: ViewerSession?
         do {
             e = try ViewerSession.connect(params(hevc: hevc, videoTransport: "Tcp"))
@@ -408,7 +395,7 @@ private final class SelfTest {
               "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，videoTcp=\(st.videoTcp)")
     }
 
-    private func runBidirFileClipTest(host: MacHost, hevc: Bool) {
+    private func runBidirFileClipTest(hevc: Bool) {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("uulan-selftest-clip-\(UUID().uuidString)")
         let srcDir = workDir.appendingPathComponent("src")
@@ -426,23 +413,14 @@ private final class SelfTest {
         try? dataB.write(to: fileB)
         try? dataEmpty.write(to: fileEmpty)
 
+        // What the viewer copies is kept for the test instead of going on this Mac's pasteboard.
         var hostClips: [(UInt32, [String: Any])] = []
         let clipLock = NSLock()
-        host.server.onFileConnection = { fd, token in
-            _ = uulan_host_file_accept(fd, token)
-        }
-        host.server.onSessionEnd = { token in
-            uulan_host_session_end(token)
-        }
-        host.server.onClipboardFiles = { token, clip in
-            clipLock.lock()
-            hostClips.append((token, clip))
-            clipLock.unlock()
-        }
-        defer {
-            host.server.onFileConnection = nil
-            host.server.onSessionEnd = nil
-            host.server.onClipboardFiles = nil
+        TestHost.watchClips(true)
+        defer { TestHost.watchClips(false) }
+        let pollClips = {
+            let got = TestHost.takeClips()
+            clipLock.lock(); hostClips += got; clipLock.unlock()
         }
 
         var d: ViewerSession?
@@ -477,7 +455,6 @@ private final class SelfTest {
         }
         defer {
             ViewerSession.closeViewerFileLink(viewerId: viewerId)
-            uulan_host_session_end(sd.info.token)
         }
 
         let srcPaths = [fileA.path, fileEmpty.path, srcDir.appendingPathComponent("测试目录").path]
@@ -488,6 +465,7 @@ private final class SelfTest {
            let c2hId = (c2hObj["id"] as? NSNumber)?.uint32Value {
             sd.clipboardFiles(c2hJson)
             let gotHostAnnounce = wait(3) {
+                pollClips()
                 clipLock.lock(); defer { clipLock.unlock() }
                 return hostClips.contains { $0.0 == sd.info.token && (($0.1["id"] as? NSNumber)?.uint32Value == c2hId) }
             }
@@ -519,7 +497,7 @@ private final class SelfTest {
         }
 
         // 2. H -> C: Host announces files -> Viewer receives ClipboardFiles, lists, fetches, verifies contents.
-        host.server.announceClipboardFiles(srcPaths)
+        TestHost.copyFiles(srcPaths)
         let gotViewerAnnounce = wait(3) { !pd.read { $0.clipFiles }.isEmpty }
         if gotViewerAnnounce,
            let h2cJson = pd.read({ $0.clipFiles.last }),
@@ -591,9 +569,11 @@ private final class SelfTest {
         }
 
         // 4. Explicit withdrawal C->H.
+        pollClips()
         let beforeWithdraw = hostClips.count
         sd.withdrawClipboardFiles()
         let gotWithdraw = wait(3) {
+            pollClips()
             clipLock.lock(); defer { clipLock.unlock() }
             return hostClips.dropFirst(beforeWithdraw).contains {
                 $0.0 == sd.info.token && (($0.1["tops"] as? [[Any]])?.isEmpty == true)
@@ -676,6 +656,38 @@ private final class SelfTest {
         check(!e2e.isEmpty && m < 50, "延迟", String(
             format: "%d 个 500 ms 区间的中位数：采集→交给解码 %.1f ms（p95 %.1f），采集→收到 %.1f，采集→发出 %.1f，编码 %.1f",
             e2e.count, m, median(e2e95), median(rx), median(tx), median(enc)))
+    }
+}
+
+/// The host as the app runs it: the Rust engine with this library's adapters.
+private enum TestHost {
+    /// Nil, or why it couldn't start.
+    static func start(port: UInt16, password: String, telemetryLog: String) -> String? {
+        guard let e = uulan_hs_test_start(port, password, telemetryLog) else { return nil }
+        defer { uulan_free_string(e) }
+        return String(cString: e)
+    }
+
+    static func stop() { uulan_hs_test_stop() }
+    static func disconnect() { uulan_hs_test_disconnect() }
+    static var hasSession: Bool { uulan_hs_test_has_session() }
+    static func watchClips(_ on: Bool) { uulan_hs_test_watch_clips(on) }
+
+    /// Files the viewer copied (or withdrew: no tops) since the last call: (session token, clip).
+    static func takeClips() -> [(UInt32, [String: Any])] {
+        guard let p = uulan_hs_test_take_clips() else { return [] }
+        defer { uulan_free_string(p) }
+        let list = (try? JSONSerialization.jsonObject(with: Data(String(cString: p).utf8))) as? [[String: Any]] ?? []
+        return list.compactMap { e in
+            guard let t = (e["token"] as? NSNumber)?.uint32Value, let c = e["clip"] as? [String: Any] else { return nil }
+            return (t, c)
+        }
+    }
+
+    /// As if `paths` were copied on this Mac during the session.
+    static func copyFiles(_ paths: [String]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: paths) else { return }
+        String(decoding: data, as: UTF8.self).withCString { uulan_hs_test_copy_files($0) }
     }
 }
 

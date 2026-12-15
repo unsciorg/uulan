@@ -72,6 +72,8 @@ data class ActiveSessionState(
     /** 熄屏: the host's displays are dark. */
     val displaysOff: Boolean = false,
     val privacySupported: Boolean = true,
+    /** 超级屏: the index into SessionEngine.superScreenLabels that is on, or -1. */
+    val superScreen: Int = -1,
     val gameMode: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
     val stats: StatsSnapshot = StatsSnapshot(),
@@ -709,9 +711,18 @@ class SessionEngine private constructor(context: Context) {
                 val on = a == UulanNative.PRIVACY_ON
                 val dark = a == UulanNative.PRIVACY_DISPLAYS_OFF
                 val supported = a != UulanNative.PRIVACY_UNSUPPORTED
+                val h = handleRef.get()
+                val superScreen = if (h != 0L) UulanNative.netSuperScreenCurrent(h) else -1
                 _state.update { s ->
                     val sess = s.session ?: return@update s
-                    s.copy(session = sess.copy(privacyOn = on, displaysOff = dark, privacySupported = supported))
+                    s.copy(
+                        session = sess.copy(
+                            privacyOn = on,
+                            displaysOff = dark,
+                            privacySupported = supported,
+                            superScreen = superScreen,
+                        ),
+                    )
                 }
                 // The note comes from the shared Rust code (it also falls back for older hosts).
                 val msg = data?.toString(Charsets.UTF_8).orEmpty()
@@ -1186,6 +1197,22 @@ class SessionEngine private constructor(context: Context) {
         if (h == 0L) return
         showNotice(if (sess.displaysOff) "正在恢复对方的显示器…" else "正在关闭对方的显示器（熄屏要几秒）…")
         UulanNative.netPrivacyMode(h, if (sess.displaysOff) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_DISPLAYS_OFF)
+    }
+
+    /** 超级屏's sizes, from the shared Rust list (the first: this phone's own screen). */
+    val superScreenLabels: List<String> by lazy {
+        runCatching {
+            val arr = org.json.JSONArray(UulanNative.superScreens())
+            List(arr.length()) { arr.getJSONObject(it).optString("label") }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 超级屏: the host's displays dark, with a virtual monitor of size [index] (again: off). */
+    fun pickSuperScreen(index: Int) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        val note = UulanNative.netSuperScreen(h, index)
+        if (note.isNotEmpty()) showNotice(note)
     }
 
     /** Saves a picture picked on Android as the viewer's privacy-screen image and pushes it to the host. */

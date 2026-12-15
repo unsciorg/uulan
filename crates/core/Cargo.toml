@@ -8,10 +8,16 @@ publish = false
 description = "uulan protocol, settings, discovery and viewer network session"
 
 [dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 anyhow = "1"
 socket2 = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff"], optional = true }
+
+[features]
+# Pictures 微信输入法 made files are recognised in any encoding (clip_watch).
+pictures = ["dep:image"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

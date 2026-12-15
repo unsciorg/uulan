@@ -1,10 +1,12 @@
 import AppKit
+import CUulan
 import Foundation
 import UulanAppleCore
 
 /// Two-way clipboard sync: plain text and file announcements both ways. Polls NSPasteboard
 /// (macOS has no change notification) and strictly guards against loopback via `changeCount`
-/// and `ownFiles`.
+/// and `ownFiles`. What a copy here announces, and 微信输入法's pictures put back, is decided in
+/// Rust (crates/core/src/clip_watch.rs, the same as on Windows): this reads and writes.
 final class ClipboardSync {
     private let pb: NSPasteboard
     private let send: (String) -> Void
@@ -17,15 +19,12 @@ final class ClipboardSync {
     private var lastChange = 0
     /// The change count of files offered from the other side (staged for the session), or -1.
     private var ownFiles = -1
-    /// Whether the most recent local copy we announced was a file list.
-    private var announcedLocalFiles = false
-    /// The picture synced last.
-    private var lastPicture = LastPicture()
+    /// The policy's handle (uulan_clip_*).
+    private let watch: UInt64
     /// The change count of the last files that were 微信输入法's doing: looked at once.
     private var weTypeChange = -1
     private let stopLock = NSLock()
     private var stopped = false
-    static let maxBytes = 1 << 20 - 64
 
     private var isStopped: Bool {
         stopLock.lock()
@@ -47,6 +46,11 @@ final class ClipboardSync {
         self.sendImage = sendImage
         self.onWithdrawLocalFiles = onWithdrawLocalFiles
         self.onLocalOverwrite = onLocalOverwrite
+        self.watch = uulan_clip_new(sendFiles != nil)
+    }
+
+    deinit {
+        uulan_clip_free(watch)
     }
 
     private func onMain(_ f: @escaping () -> Void) {
@@ -76,35 +80,59 @@ final class ClipboardSync {
     }
 
     private func announceExistingFilesIfAny(skipChangeCount: Int) {
-        guard let sendFiles,
+        guard sendFiles != nil,
               lastChange != ownFiles,
               lastChange != skipChangeCount,
-              let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty, lastChange != weTypeChange, !takeWeTypePicture(urls)
+              lastChange != weTypeChange,
+              let urls = copiedFiles()
         else { return }
-        lastPicture.otherCopied()
-        announcedLocalFiles = true
-        sendFiles(urls.map(\.path))
+        filesCopied(urls)
     }
 
-    /// The copied file is a picture 微信输入法 put there (see `WeType`): the last one is put back as a
-    /// picture and not announced, another one is synced as a picture.
-    private func takeWeTypePicture(_ urls: [URL]) -> Bool {
-        guard let sendImage, let file = WeType.picture(urls) else { return false }
-        switch lastPicture.seen(file) {
-        case let .again(png):
-            weTypeChange = lastChange
-            guard let png else { return true }
-            writePicture(png, tiff: NSBitmapImageRep(data: png)?.tiffRepresentation)
-            log("clipboard: 微信输入法 made the picture a file: put back (\(png.count) bytes)")
-        case .new:
-            guard let png = WeType.png(file) else { return false }
-            weTypeChange = lastChange
-            lastPicture.copied(png)
-            announcedLocalFiles = true
-            sendImage(png)
+    private func copiedFiles() -> [URL]? {
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.isEmpty == false ? urls : nil
+    }
+
+    private func filesCopied(_ urls: [URL]) {
+        guard let json = try? JSONSerialization.data(withJSONObject: urls.map(\.path)) else { return }
+        let change = lastChange
+        let code = changed(1, json)
+        // Not files after all, but 微信输入法's picture: not looked at again.
+        if code != 2 && code != 5 { weTypeChange = change }
+    }
+
+    /// Asks the policy about a copy here, and does what it says.
+    @discardableResult
+    private func changed(_ kind: UInt8, _ data: Data) -> UInt8 {
+        var out: UnsafeMutablePointer<UInt8>?
+        var outLen = 0
+        let code = data.withUnsafeBytes { b in
+            uulan_clip_changed(watch, kind, b.bindMemory(to: UInt8.self).baseAddress, b.count, &out, &outLen)
         }
-        return true
+        var body: Data?
+        if let out {
+            body = Data(bytes: out, count: outLen)
+            uulan_free_bytes(out, outLen)
+        }
+        switch code {
+        case 1:
+            if let body { send(String(decoding: body, as: UTF8.self)) }
+        case 2:
+            if let body, let paths = (try? JSONSerialization.jsonObject(with: body)) as? [String] { sendFiles?(paths) }
+        case 3:
+            if let body { sendImage?(body) }
+        case 4:
+            if let png = body {
+                writePicture(png, tiff: NSBitmapImageRep(data: png)?.tiffRepresentation)
+                log("clipboard: 微信输入法 made the picture a file: put back (\(png.count) bytes)")
+            }
+        case 5:
+            onWithdrawLocalFiles?()
+        default:
+            break
+        }
+        return code
     }
 
     func stop() {
@@ -120,7 +148,7 @@ final class ClipboardSync {
                 self.pb.clearContents()
             }
             self.ownFiles = -1
-            self.announcedLocalFiles = false
+            uulan_clip_reset(self.watch)
         }
     }
 
@@ -145,35 +173,14 @@ final class ClipboardSync {
         if cc == ownFiles { return }
         ownFiles = -1
         onLocalOverwrite?()
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            if takeWeTypePicture(urls) { return }
-            lastPicture.otherCopied()
-            if let sendFiles {
-                announcedLocalFiles = true
-                sendFiles(urls.map(\.path))
-            } else if announcedLocalFiles {
-                announcedLocalFiles = false
-                onWithdrawLocalFiles?()
-            }
-            return
-        }
-        if let sendImage, Self.imageFirst(pb), let png = Self.pngData(pb) {
-            lastPicture.copied(png)
-            // Announced like files: the peer withdraws what it offered before.
-            announcedLocalFiles = true
-            sendImage(png)
-            return
-        }
-        lastPicture.otherCopied()
-        if let s = pb.string(forType: .string), !s.isEmpty, s.utf8.count <= ClipboardSync.maxBytes {
-            announcedLocalFiles = false
-            send(s)
-            return
-        }
-        if announcedLocalFiles {
-            announcedLocalFiles = false
-            onWithdrawLocalFiles?()
+        if let urls = copiedFiles() {
+            filesCopied(urls)
+        } else if sendImage != nil, Self.imageFirst(pb), let png = Self.pngData(pb) {
+            changed(2, png)
+        } else if let s = pb.string(forType: .string) {
+            changed(3, Data(s.utf8))
+        } else {
+            changed(0, Data())
         }
     }
 
@@ -199,13 +206,21 @@ final class ClipboardSync {
     /// TIFF (what older apps read). False when it can't be read.
     @discardableResult
     func applyImage(pngPath: String) -> Bool {
-        guard let png = FileManager.default.contents(atPath: pngPath), !png.isEmpty else { return false }
+        guard let png = FileManager.default.contents(atPath: pngPath) else { return false }
+        return applyImage(png: png)
+    }
+
+    /// `applyImage(pngPath:)` with the PNG's bytes.
+    @discardableResult
+    func applyImage(png: Data) -> Bool {
+        guard !png.isEmpty else { return false }
         let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation
         onMain { [weak self] in
             guard let self, !self.isStopped else { return }
             self.writePicture(png, tiff: tiff)
-            self.lastPicture.copied(png)
-            self.announcedLocalFiles = false
+            png.withUnsafeBytes { b in
+                uulan_clip_remote(self.watch, 2, b.bindMemory(to: UInt8.self).baseAddress, b.count)
+            }
         }
         return true
     }
@@ -225,10 +240,9 @@ final class ClipboardSync {
             guard let self else { return }
             self.pb.clearContents()
             self.pb.setString(text, forType: .string)
-            self.lastPicture.otherCopied()
+            uulan_clip_remote(self.watch, 3, nil, 0)
             self.lastChange = self.pb.changeCount
             self.ownFiles = -1
-            self.announcedLocalFiles = false
         }
     }
 
@@ -236,88 +250,10 @@ final class ClipboardSync {
     /// files offered from the other side, taken off the pasteboard again when the session ends.
     func markOwn(stagedFiles: Bool = false) {
         lastChange = pb.changeCount
-        lastPicture.otherCopied()
+        uulan_clip_remote(watch, 1, nil, 0)
         if stagedFiles {
             ownFiles = lastChange
-            announcedLocalFiles = false
         }
-    }
-}
-
-/// 微信输入法 syncs the clipboards of a person's devices too, and puts a picture there as a file in
-/// its cache folder: a picture synced by uulan came back through it as a copied file, on the
-/// computer it was copied on. The same as crates/core/src/wetype.rs, which says more.
-enum WeType {
-    private static let types: Set<String> = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff"]
-    private static let maxBytes = 64 << 20
-
-    /// The contents of the picture file, if that is what the copied files are.
-    static func picture(_ urls: [URL]) -> Data? {
-        guard urls.count == 1, let u = urls.first, types.contains(u.pathExtension.lowercased()) else { return nil }
-        let dir = u.deletingLastPathComponent()
-        guard ["dsclp", "ClipboardTmp"].contains(dir.lastPathComponent),
-              dir.deletingLastPathComponent().lastPathComponent == "WeType",
-              let size = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= maxBytes
-        else { return nil }
-        return try? Data(contentsOf: u)
-    }
-
-    static func png(_ d: Data) -> Data? {
-        if d.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return d }
-        return NSBitmapImageRep(data: d)?.representation(using: .png, properties: [:])
-    }
-
-    /// Whether two encodings are of the same picture, coarsely: the size, and the colours of a
-    /// 16 × 16 version. It may have lost its transparency or colour profile on the way.
-    static func same(_ a: Data, _ b: Data) -> Bool {
-        if a == b { return true }
-        guard let x = look(a), let y = look(b), x.width == y.width, x.height == y.height else { return false }
-        let off = zip(x.cells, y.cells).map { abs(Int($0) - Int($1)) }
-        return off.reduce(0, +) <= 8 * off.count && off.allSatisfy { $0 <= 48 }
-    }
-
-    private static func look(_ d: Data) -> (width: Int, height: Int, cells: [UInt8])? {
-        let n = 16
-        guard let src = CGImageSourceCreateWithData(d as CFData, nil),
-              let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
-              let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
-        guard let p = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
-        return (img.width, img.height, (0..<n * n * 4).filter { $0 % 4 != 3 }.map { p[$0] })
-    }
-}
-
-/// The last picture that was copied here or came from the other side.
-struct LastPicture {
-    enum Seen {
-        /// The picture we have already: nothing to announce; with a PNG, to be put back.
-        case again(Data?)
-        case new
-    }
-
-    private var png: Data?
-    private var at = Date.distantPast
-    /// Nothing else was copied since.
-    private var current = false
-    private var putBack = 0
-
-    mutating func copied(_ d: Data) {
-        (png, at, current, putBack) = (d, Date(), true, 0)
-    }
-
-    /// Text or files were copied, here or on the other side.
-    mutating func otherCopied() { current = false }
-
-    /// 微信输入法 put `file` on the pasteboard. Should it answer every time, it has its way after 3.
-    mutating func seen(_ file: Data) -> Seen {
-        guard let png, current || Date().timeIntervalSince(at) <= 30, WeType.same(png, file) else { return .new }
-        guard current, putBack < 3 else { return .again(nil) }
-        putBack += 1
-        return .again(png)
     }
 }
 

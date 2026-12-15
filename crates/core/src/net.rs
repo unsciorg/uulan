@@ -44,6 +44,8 @@ pub struct Params {
     /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
     /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
+    /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
+    pub regions: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +82,10 @@ pub struct SessionInfo {
     pub host_name: String,
     /// OS_MAC / OS_WINDOWS (HelloAck trailer).
     pub host_os: u8,
+    /// CAP_* bits (HelloAck trailer after the OS; `legacy_caps` for older hosts).
+    pub caps: u32,
+    /// The host sends HEVC region updates (asked for with `Params::regions`, granted).
+    pub regions: bool,
 }
 
 impl SessionInfo {
@@ -91,6 +97,8 @@ impl SessionInfo {
 pub struct Frame {
     pub id: u32,
     pub key: bool,
+    /// A region packet (`regions::Update`), not an access unit.
+    pub region: bool,
     pub data: Vec<u8>,
     /// Capture time translated to the client clock (None until clock sync converges).
     pub capture_us: Option<u64>,
@@ -956,12 +964,17 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() {
+    if viewport.is_some() || screen.is_some() || p.regions {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if let Some((sw, sh, scale)) = screen {
+    if screen.is_some() || p.regions {
+        let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
+    }
+    // The stream trailer: the HelloAck then ends with what was granted.
+    if p.regions {
+        w.u32(crate::regions::CAP_REGIONS | crate::regions::CAP_TIERS);
     }
     w.0
 }
@@ -1010,6 +1023,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             displays: Vec::new(),
             host_name: String::new(),
             host_os: OS_MAC,
+            caps: 0,
+            regions: false,
         })
         .and_then(|mut info| {
             let granted = r.u8()?;
@@ -1025,6 +1040,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.displays = read_displays(&mut r)?;
             info.host_name = r.str8()?;
             info.host_os = r.u8().unwrap_or(OS_MAC);
+            info.caps = r.u32().unwrap_or_else(|| legacy_caps(info.host_os));
+            let stream = if p.regions { r.u32().unwrap_or(0) } else { 0 };
+            info.regions = stream & crate::regions::CAP_TIERS != 0 && info.hevc && !info.chroma_444;
             Some(info)
         })
     };
@@ -1172,19 +1190,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
-    let (frame_tx, frame_rx) = channel();
-    let frame_sink = FrameSinkSlot::default();
-    let frame_out = Arc::new(Mutex::new(FrameOutput {
-        tx: frame_tx,
-        sink_slot: frame_sink.clone(),
-        sink: None,
-    }));
-    let clock = Arc::new(ClockSync::default());
-    let last_delivered = Arc::new(AtomicU32::new(0));
-
     if let Some(video_sock) = initial_video_tcp {
         let tcp_rx = TcpVideoRx {
             sock: video_sock,
+            regions: info.regions,
             frame_out: frame_out.clone(),
             stats: stats.clone(),
             clock: clock.clone(),
@@ -1200,6 +1209,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let auto_ctx = (p.video_transport == VideoTransport::Auto).then(|| AutoSwitchCtx {
         control_addr: addr,
         token: info.token,
+        regions: info.regions,
         frame_out: frame_out.clone(),
         clock: clock.clone(),
         last_delivered: last_delivered.clone(),
@@ -1222,6 +1232,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         auto_ctx,
         notices,
     );
+    rx.regions = info.regions;
     if !stats.video_tcp_active.load(Relaxed)
         && (std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()))
     {
@@ -1321,6 +1332,7 @@ impl FrameOutput {
 struct AutoSwitchCtx {
     control_addr: SocketAddr,
     token: u32,
+    regions: bool,
     frame_out: Arc<Mutex<FrameOutput>>,
     clock: Arc<ClockSync>,
     last_delivered: Arc<AtomicU32>,
@@ -1395,6 +1407,7 @@ impl AutoTcpDetector {
 
 struct TcpVideoRx {
     sock: TcpStream,
+    regions: bool,
     frame_out: Arc<Mutex<FrameOutput>>,
     stats: Arc<Stats>,
     clock: Arc<ClockSync>,
@@ -1455,10 +1468,14 @@ impl TcpVideoRx {
                 continue;
             }
             let assembled_us = now_us();
-            let key = flags & 1 != 0;
+            let key = flags & VIDEO_F_KEY != 0;
+            let region = flags & VIDEO_F_REGION != 0;
+            if region && (key || !self.regions) {
+                continue;
+            }
             self.stats.bytes.fetch_add(payload_len as u64, Relaxed);
             if !got_key {
-                if !key {
+                if !key || region {
                     continue;
                 }
                 got_key = true;
@@ -1479,6 +1496,7 @@ impl TcpVideoRx {
             let f = Frame {
                 id: fid,
                 key,
+                region,
                 data,
                 capture_us,
                 first_pkt_us,
@@ -1567,6 +1585,7 @@ struct Asm {
     data: Vec<u8>,
     last_len: usize,
     key: bool,
+    region: bool,
     cap: u64,
     first_seen: u64,
     last_nack: u64,
@@ -1596,6 +1615,7 @@ impl Asm {
             data: Vec::new(),
             last_len: 0,
             key: false,
+            region: false,
             cap: 0,
             first_seen: now,
             last_nack: 0,
@@ -1643,6 +1663,8 @@ impl Asm {
 }
 
 struct UdpRx {
+    /// Region packets were granted: others are dropped.
+    regions: bool,
     sock: UdpSocket,
     host: SocketAddr,
     token: u32,
@@ -1761,6 +1783,7 @@ impl UdpRx {
         #[cfg(test)]
         let sink_slot = frame_out.lock().unwrap().sink_slot.clone();
         UdpRx {
+            regions: false,
             sock,
             host,
             token,
@@ -2077,8 +2100,9 @@ impl UdpRx {
     fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
         let key = flags & VIDEO_F_KEY != 0;
         let small = flags & VIDEO_F_SMALL != 0;
+        let region = flags & VIDEO_F_REGION != 0;
         let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
-        if count == 0 || idx >= count || payload.len() > unit {
+        if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
             return;
         }
         if small {
@@ -2116,7 +2140,7 @@ impl UdpRx {
             }
         }
         let i = idx as usize;
-        if a.count != count || a.unit != unit || a.have[i] {
+        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.region != region)) {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -2127,6 +2151,7 @@ impl UdpRx {
         a.hi = a.hi.max(idx + 1);
         a.last_rx_alive = alive;
         a.key = key;
+        a.region = region;
         a.cap = cap;
         let off = i * unit;
         a.data[off..off + payload.len()].copy_from_slice(payload);
@@ -2213,7 +2238,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered.store(id, Relaxed);
-        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
         let mut out = self.frame_out.lock().unwrap();
         if !self.stats.video_tcp_active.load(Relaxed) {
             out.send(f);
@@ -2245,6 +2270,7 @@ impl UdpRx {
             }
             let tcp_rx = TcpVideoRx {
                 sock,
+                regions: ctx.regions,
                 frame_out: ctx.frame_out,
                 stats,
                 clock: ctx.clock,
@@ -2793,6 +2819,7 @@ mod tests {
             swap_ctrl_cmd: true,
             viewport: None,
             screen: None,
+            regions: false,
         }
     }
 
@@ -2952,12 +2979,17 @@ mod tests {
             let (ty, body) = read_msg(&mut s).unwrap();
             assert_eq!(ty, VIDEO_READY);
             assert!(body.is_empty());
-            // Send a P-frame first (must be skipped), then a keyframe, then a P-frame.
-            for (fid, key, payload) in [(10u32, false, b"skip".as_slice()), (11, true, b"key-au"), (12, false, b"p-au")] {
+            // Send a P-frame first (must be skipped), then a keyframe, then a P-frame, then a region packet.
+            for (fid, flags, payload) in [
+                (10u32, 0u8, b"skip".as_slice()),
+                (11, VIDEO_F_KEY, b"key-au"),
+                (12, 0, b"p-au"),
+                (13, VIDEO_F_REGION, b"reg-au"),
+            ] {
                 let mut w = Writer::with_capacity(18 + payload.len());
                 w.u32((TCP_VIDEO_FRAME_HEADER + payload.len()) as u32)
                     .u8(VIDEO_FRAME)
-                    .u8(key as u8)
+                    .u8(flags)
                     .u32(fid)
                     .u64(1000 + fid as u64)
                     .bytes(payload);
@@ -2979,6 +3011,7 @@ mod tests {
         let ctl_sock = TcpStream::connect(ctl_dummy.local_addr().unwrap()).unwrap();
         let tcp_rx = TcpVideoRx {
             sock,
+            regions: true,
             frame_out,
             stats: stats.clone(),
             clock,
@@ -2991,10 +3024,12 @@ mod tests {
         let th = std::thread::spawn(move || tcp_rx.run());
         let f1 = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let f2 = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!((f1.id, f1.key, f1.data.as_slice()), (11, true, b"key-au".as_slice()));
-        assert_eq!((f2.id, f2.key, f2.data.as_slice()), (12, false, b"p-au".as_slice()));
+        let f3 = frame_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((f1.id, f1.key, f1.region, f1.data.as_slice()), (11, true, false, b"key-au".as_slice()));
+        assert_eq!((f2.id, f2.key, f2.region, f2.data.as_slice()), (12, false, false, b"p-au".as_slice()));
+        assert_eq!((f3.id, f3.key, f3.region, f3.data.as_slice()), (13, false, true, b"reg-au".as_slice()));
         assert!(stats.video_tcp_active.load(Relaxed));
-        assert_eq!(last_delivered.load(Relaxed), 12);
+        assert_eq!(last_delivered.load(Relaxed), 13);
         server.join().unwrap();
         th.join().unwrap();
     }

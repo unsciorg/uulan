@@ -22,6 +22,8 @@ pub struct Decoded {
 
 #[allow(dead_code)] // held only for its Drop
 pub enum Keep {
+    /// A texture of our own (the region canvas).
+    Surface,
     Mf(IMFSample),
     Va(Arc<()>),
 }

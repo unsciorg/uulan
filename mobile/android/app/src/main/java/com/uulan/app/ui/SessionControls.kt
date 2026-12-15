@@ -951,46 +951,65 @@ fun SessionControlSidebar(
 
                         SmallTitle(text = "高级与状态")
                         Card(modifier = Modifier.fillMaxWidth()) {
-                            SwitchPreference(
-                                title = "隐私屏",
-                                summary = if (session.privacySupported) "被控端黑屏" else "对方不支持",
-                                checked = session.privacyOn,
-                                enabled = session.privacySupported,
-                                startAction = {
-                                    Icon(
-                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Privacy),
-                                        contentDescription = null,
-                                        tint = MiuixTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(end = 10.dp).size(18.dp),
-                                    )
-                                },
-                                onCheckedChange = { engine.togglePrivacy() },
-                            )
-                            SwitchPreference(
-                                title = "熄屏",
-                                summary = if (session.privacySupported) "对方显示器不出画面，操作照常" else "对方不支持",
-                                checked = session.displaysOff,
-                                enabled = session.privacySupported,
-                                startAction = {
-                                    Icon(
-                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Desktop),
-                                        contentDescription = null,
-                                        tint = MiuixTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(end = 10.dp).size(18.dp),
-                                    )
-                                },
-                                onCheckedChange = { engine.toggleDisplaysOff() },
-                            )
-                            BasicComponent(
-                                title = "隐私屏图片",
-                                summary = if (uiState.hasPrivacyImage) "已设置图片（点此更换）" else "默认黑屏（点此选图）",
-                                onClick = { privacyImagePicker.launch("image/*") },
-                            )
-                            if (uiState.hasPrivacyImage) {
-                                BasicComponent(
-                                    title = "恢复隐私屏黑屏",
-                                    onClick = { engine.clearPrivacyImage() },
+                            if (session.info.can(UulanNative.CAP_PRIVACY_COVER)) {
+                                SwitchPreference(
+                                    title = "隐私屏",
+                                    summary = if (session.privacySupported) "被控端黑屏" else "对方不支持",
+                                    checked = session.privacyOn,
+                                    enabled = session.privacySupported,
+                                    startAction = {
+                                        Icon(
+                                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Privacy),
+                                            contentDescription = null,
+                                            tint = MiuixTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 10.dp).size(18.dp),
+                                        )
+                                    },
+                                    onCheckedChange = { engine.togglePrivacy() },
                                 )
+                            }
+                            if (session.info.can(UulanNative.CAP_PRIVACY_DISPLAYS_OFF)) {
+                                SwitchPreference(
+                                    title = "熄屏",
+                                    summary = if (session.privacySupported) "对方显示器不出画面，操作照常" else "对方不支持",
+                                    checked = session.displaysOff,
+                                    enabled = session.privacySupported,
+                                    startAction = {
+                                        Icon(
+                                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Desktop),
+                                            contentDescription = null,
+                                            tint = MiuixTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 10.dp).size(18.dp),
+                                        )
+                                    },
+                                    onCheckedChange = { engine.toggleDisplaysOff() },
+                                )
+                            }
+                            if (session.info.can(UulanNative.CAP_SUPER_SCREEN) && engine.superScreenLabels.isNotEmpty()) {
+                                WindowDropdownPreference(
+                                    title = "超级屏",
+                                    items = listOf("关闭") + engine.superScreenLabels,
+                                    selectedIndex = session.superScreen + 1,
+                                    onSelectedIndexChange = { idx ->
+                                        when {
+                                            idx == 0 && session.superScreen >= 0 -> engine.pickSuperScreen(session.superScreen)
+                                            idx > 0 && idx - 1 != session.superScreen -> engine.pickSuperScreen(idx - 1)
+                                        }
+                                    },
+                                )
+                            }
+                            if (session.info.can(UulanNative.CAP_PRIVACY_IMAGE)) {
+                                BasicComponent(
+                                    title = "隐私屏图片",
+                                    summary = if (uiState.hasPrivacyImage) "已设置图片（点此更换）" else "默认黑屏（点此选图）",
+                                    onClick = { privacyImagePicker.launch("image/*") },
+                                )
+                                if (uiState.hasPrivacyImage) {
+                                    BasicComponent(
+                                        title = "恢复隐私屏黑屏",
+                                        onClick = { engine.clearPrivacyImage() },
+                                    )
+                                }
                             }
                             SwitchPreference(
                                 title = "游戏模式",

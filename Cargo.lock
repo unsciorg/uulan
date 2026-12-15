@@ -4254,6 +4254,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "mac"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7656,6 +7662,7 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "uulan-core",
+ "uulan-host-core",
  "uulan-mobile-ffi",
  "uulan-ui",
  "windows 0.58.0",
@@ -7667,10 +7674,24 @@ name = "uulan-core"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "image",
  "libc",
+ "lz4_flex",
  "serde",
  "serde_json",
  "socket2 0.5.10",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "uulan-host-core"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde_json",
+ "socket2 0.5.10",
+ "uulan-core",
  "windows 0.58.0",
 ]
 

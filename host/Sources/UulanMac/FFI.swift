@@ -231,83 +231,6 @@ public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
     return nil
 }
 
-// MARK: host
-
-private var macHost: MacHost?
-
-/// Starts the host (main thread). Returns NULL on success, else the error (free with ls_free).
-/// Events: {"event":"host_status","peer":"…"|null}; for file transfer (handled in Rust):
-/// {"event":"file_conn","fd":N,"token":T} (the callback owns fd and answers FILE_HELLO),
-/// {"event":"file_pull","token":T,"paths":[…],"viewers":true when they are the viewer's own files},
-/// {"event":"session_end","token":T}.
-/// Calling it again only replaces the password and callback and turns it on.
-@_cdecl("ls_host_start")
-public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb: LSEventCallback,
-                          _ ctx: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
-    let pw = String(cString: password)
-    let host: MacHost
-    if let h = macHost {
-        h.server.password = pw
-        host = h
-    } else {
-        HostPermissions.request()
-        var opts = HostOptions()
-        opts.port = port
-        do {
-            host = try MacHost.start(opts: opts, password: pw)
-        } catch {
-            return cString("\(error)")
-        }
-        macHost = host
-    }
-    host.server.onStatus = { s in
-        var peer: Any = NSNull()
-        if let s {
-            peer = "\(s.peer) · \(s.width)×\(s.height) @ \(s.fps) fps · \(s.displayName)"
-        }
-        emit(cb, ctx, ["event": "host_status", "peer": peer])
-    }
-    host.server.onFileConnection = { fd, token in
-        emit(cb, ctx, ["event": "file_conn", "fd": Int(fd), "token": Int(token)])
-    }
-    host.server.onFilePull = { token, paths in
-        emit(cb, ctx, ["event": "file_pull", "token": Int(token), "paths": paths ?? [], "viewers": paths == nil])
-    }
-    host.server.onSessionEnd = { token in
-        emit(cb, ctx, ["event": "session_end", "token": Int(token)])
-    }
-    host.enabled = true
-    return nil
-}
-
-/// Files the viewer pasted arrived (`paths_json`: JSON array of the staged items): they go on the
-/// pasteboard and ⌘V is pressed in the current session. Any thread.
-@_cdecl("ls_host_paste_files")
-public func ls_host_paste_files(_ paths_json: UnsafePointer<CChar>) {
-    let text = String(cString: paths_json)
-    guard let paths = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String], !paths.isEmpty else { return }
-    macHost?.server.pasteFiles(paths)
-}
-
-/// Off: stops answering and ends the current session (sockets stay bound).
-@_cdecl("ls_host_stop")
-public func ls_host_stop() {
-    guard let h = macHost else { return }
-    h.enabled = false
-}
-
-@_cdecl("ls_host_disconnect")
-public func ls_host_disconnect() { macHost?.server.disconnectCurrent() }
-
-@_cdecl("ls_host_set_password")
-public func ls_host_set_password(_ password: UnsafePointer<CChar>) {
-    macHost?.server.password = String(cString: password)
-}
-
-/// Before quitting: tells the viewer goodbye and closes the telemetry log.
-@_cdecl("ls_host_shutdown")
-public func ls_host_shutdown() { macHost?.server.shutdown() }
-
 // MARK: viewer
 
 /// One viewer window per handle, from "connecting" to closed. Main thread only after init.
@@ -375,6 +298,7 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "event": event,
         "host_name": i.hostName,
         "host_os": Int(i.hostOS),
+        "caps": Int(i.caps),
         "display_id": Int(i.displayId),
         "displays": i.displays.map { ["id": Int($0.id), "name": $0.name, "width": $0.width, "height": $0.height, "main": $0.main] },
         "width": i.width,
