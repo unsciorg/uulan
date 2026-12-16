@@ -29,14 +29,15 @@ pub fn run(stop: &AtomicBool, scale: &AtomicU32, send: impl Fn(u8, Vec<u8>)) {
             super::desktop::follow();
             continue;
         }
-        let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        let shown = super::mouse::visible(&ci);
         let s = scale.load(Relaxed);
-        let key = (if showing { ci.hCursor.0 as usize } else { 0 }, s);
+        let key = (shown.map_or(0, |h| h.0 as usize), s);
         if key == last_key {
             continue;
         }
         last_key = key;
-        let shape = if showing { unsafe { render(ci.hCursor, f32::from_bits(s)) } } else { None };
+        let shape = shown.and_then(|h| unsafe { super::mouse::render(h, f32::from_bits(s)) });
+        // Nothing to show (an app hid the pointer): a transparent picture.
         let shape = shape.unwrap_or(Shape { w: 8, h: 8, hot: (0, 0), bgra: vec![0; 8 * 8 * 4] });
         // FNV-1a over pixels + geometry, like the Mac host.
         let mut hash: u32 = 2_166_136_261;

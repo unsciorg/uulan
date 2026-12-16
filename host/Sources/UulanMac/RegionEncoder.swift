@@ -223,18 +223,28 @@ final class RegionEncoder: FrameEncoder {
         let startUs = Clock.nowUs()
         // ScreenCaptureKit hands the same buffer again when asked for a frame while idle.
         if pb === previous && !force && !refine { return }
-        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return }
-        var curLocked = true
         let prev = refine ? nil : previous
-        var prevLocked = prev.map { CVPixelBufferLockBaseAddress($0, .readOnly) == kCVReturnSuccess } ?? false
+        // Locked when the engine asks for the pixels: that waits for the GPU to finish the
+        // picture, and a whole capture goes to VideoToolbox as it is (it waits itself).
+        var curLocked = false, prevLocked = false
+        var cur = UulanNv12(), old = prev.map { _ in UulanNv12() }
+        func lockPictures() -> Bool {
+            curLocked = CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess
+            guard curLocked else { return false }
+            cur = Self.planes(pb)
+            if let prev {
+                prevLocked = CVPixelBufferLockBaseAddress(prev, .readOnly) == kCVReturnSuccess
+                old = prevLocked ? Self.planes(prev) : nil
+            }
+            return true
+        }
         func unlock() {
             if curLocked { CVPixelBufferUnlockBaseAddress(pb, .readOnly); curLocked = false }
             if prevLocked, let prev { CVPixelBufferUnlockBaseAddress(prev, .readOnly); prevLocked = false }
         }
         defer { unlock() }
+        if refine && !lockPictures() { return }
 
-        var cur = Self.planes(pb)
-        var old = prevLocked ? prev.map(Self.planes) : nil
         var plan = [UInt32](repeating: 0, count: 10)
         func ask(busy: Bool) -> UInt8 {
             let fid = nextId
@@ -266,14 +276,20 @@ final class RegionEncoder: FrameEncoder {
             return broken
         }
         lock.lock()
-        let busy = inFlight > 0
+        var busy = inFlight > 0
         lock.unlock()
-        var step = ask(busy: busy && !mend())
+        busy = busy && !mend()
+        var step = ask(busy: busy)
         if step == 3 {
             // Region updates are against the picture sent last: the ones in flight go out first.
             full?.drain()
             _ = mend()
+            busy = false
             step = ask(busy: false)
+        }
+        if step == 4 {
+            guard lockPictures() else { return }
+            step = ask(busy: busy)
         }
         old = nil
         switch step {
@@ -540,7 +556,7 @@ final class RegionEncoder: FrameEncoder {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
-                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+                VTSession.setFps(session, fps)
                 self.fps = fps
             }
             final class Box { var au: (bytes: [UInt8], key: Bool)? }
@@ -573,7 +589,7 @@ final class RegionEncoder: FrameEncoder {
             VTSession.setRate(session, from: self.kbps, to: kbps)
             self.kbps = kbps
             if fps != self.fps {
-                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+                VTSession.setFps(session, fps)
                 self.fps = fps
             }
             let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil

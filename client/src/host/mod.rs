@@ -14,6 +14,7 @@ mod displays;
 mod encoder;
 mod hdr;
 mod input;
+mod mouse;
 pub(crate) use input::self_elevated;
 mod nvenc;
 mod platform;
@@ -24,6 +25,7 @@ pub(crate) mod privacy;
 mod reason;
 pub mod service;
 pub mod vdisplay;
+mod worker;
 
 use crate::proto::*;
 use anyhow::Result;

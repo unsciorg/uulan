@@ -101,6 +101,7 @@ impl Host for WinHost {
             video: Mutex::new(None),
             virtual_display: Mutex::new(virtual_display),
             awake: Mutex::new(awake),
+            pointer: Mutex::new(Some(super::mouse::Pointer::hold())),
         }))
     }
 }
@@ -138,6 +139,8 @@ struct WinSession {
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
     /// Keeps the monitors and the PC on, let go when it stops.
     awake: Mutex<Option<super::power::Awake>>,
+    /// Keeps a PC without a mouse showing its pointer, let go when it stops.
+    pointer: Mutex<Option<super::mouse::Pointer>>,
 }
 
 impl HostSession for WinSession {
@@ -243,6 +246,7 @@ impl HostSession for WinSession {
         }
         drop(self.virtual_display.lock().unwrap().take());
         drop(self.awake.lock().unwrap().take());
+        drop(self.pointer.lock().unwrap().take());
     }
 }
 
@@ -815,6 +819,7 @@ fn video_loop(
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {
+                let started = Instant::now();
                 // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
                 let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
                 let tex = match converted {
@@ -883,8 +888,11 @@ fn video_loop(
                 ctl.captured.fetch_add(1, Relaxed);
                 pending = None;
                 pending_blocked = false;
+                // Counted from the start of this picture: from its end, an encoder that works on
+                // this thread (the software one) added its own time to every interval, and the
+                // stream ran well below both the target rate and what the encoder could do.
                 let slack = (interval / 8).min(Duration::from_millis(2));
-                next_due = Instant::now() + interval - slack;
+                next_due = started + interval - slack;
             }
         }
     }

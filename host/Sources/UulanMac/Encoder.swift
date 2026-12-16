@@ -218,7 +218,7 @@ final class VideoEncoder: FrameEncoder {
             currentKbps = newKbps
         }
         if let newFps = fps, newFps != currentFps {
-            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: newFps))
+            VTSession.setFps(session, newFps)
             currentFps = newFps
         }
     }

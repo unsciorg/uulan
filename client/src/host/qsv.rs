@@ -9,7 +9,8 @@
 //!
 //! Frames stay on the GPU: the capture's NV12 texture is copied into one of the encoder's input
 //! surfaces (textures from our D3D11 allocator, which the runtime needs for D3D11), and each
-//! picture is encoded on the capture thread with one frame in flight, like the NVENC path.
+//! picture is encoded on a thread of its own with one frame in flight, like the NVENC path
+//! (worker.rs).
 //! Anything that fails here falls back to the MFT (`Encoder::new`, and mid-session in the video
 //! loop).
 
@@ -292,13 +293,18 @@ fn status_name(s: mfxStatus) -> String {
         MFX_ERR_LOCK_MEMORY => "LOCK_MEMORY",
         MFX_ERR_NOT_FOUND => "NOT_FOUND",
         MFX_ERR_MORE_DATA => "MORE_DATA",
-        -1 => "UNKNOWN",
-        -14 => "DEVICE_FAILED",
-        -15 => "INVALID_VIDEO_PARAM",
-        -16 => "UNDEFINED_BEHAVIOR",
-        -17 => "DEVICE_LOST",
-        -19 => "INCOMPATIBLE_VIDEO_PARAM",
-        -20 => "GPU_HANG",
+        MFX_ERR_UNKNOWN => "UNKNOWN",
+        MFX_ERR_NULL_PTR => "NULL_PTR",
+        MFX_ERR_NOT_INITIALIZED => "NOT_INITIALIZED",
+        MFX_ERR_MORE_SURFACE => "MORE_SURFACE",
+        MFX_ERR_ABORTED => "ABORTED",
+        MFX_ERR_DEVICE_LOST => "DEVICE_LOST",
+        MFX_ERR_INCOMPATIBLE_VIDEO_PARAM => "INCOMPATIBLE_VIDEO_PARAM",
+        MFX_ERR_INVALID_VIDEO_PARAM => "INVALID_VIDEO_PARAM",
+        MFX_ERR_UNDEFINED_BEHAVIOR => "UNDEFINED_BEHAVIOR",
+        MFX_ERR_DEVICE_FAILED => "DEVICE_FAILED",
+        MFX_ERR_MORE_BITSTREAM => "MORE_BITSTREAM",
+        MFX_ERR_GPU_HANG => "GPU_HANG",
         MFX_WRN_PARTIAL_ACCELERATION => "WRN_PARTIAL_ACCELERATION",
         MFX_WRN_INCOMPATIBLE_VIDEO_PARAM => "WRN_INCOMPATIBLE_VIDEO_PARAM",
         _ => "",
@@ -658,8 +664,26 @@ struct Config {
     /// LowDelayBRC (mfxExtCodingOption3): API 1.23 and up; left out when Init rejects it.
     low_delay_brc: bool,
     target_usage: u16,
-    /// Bitrates go in units of this many kbps (the fields are 16 bit).
+    /// Bitrates and buffer sizes go in units of this many kbps / KB (the fields are 16 bit).
     mult: u32,
+    /// The rate control buffer and its starting fill, in those units: 0 at Init (the runtime's
+    /// choice), then what it chose. A Reset that changes them is refused
+    /// (INCOMPATIBLE_VIDEO_PARAM), and 0 there means "work them out from the new bitrate".
+    buffer: u16,
+    delay: u16,
+}
+
+/// The units for later Resets, from what the runtime set up at Init (`got`: buffer, starting fill
+/// and multiplier, read back with GetVideoParam): the smallest multiplier from `want` up that
+/// still expresses its buffer exactly, so the bitrate has room to go up; else the runtime's own.
+/// Returns the multiplier, the buffer and the starting fill in it.
+fn reset_units(got: (u16, u16, u16), want: u32) -> (u32, u16, u16) {
+    let own = (got.2 as u32).max(1);
+    let (buffer, delay) = (got.0 as u32 * own, got.1 as u32 * own);
+    match (want.max(own)..=64).find(|m| buffer % m == 0 && delay % m == 0) {
+        Some(m) => (m, (buffer / m) as u16, (delay / m) as u16),
+        None => (own, got.0, got.1),
+    }
 }
 
 impl Params {
@@ -742,8 +766,8 @@ impl Params {
         e.RateControlMethod = MFX_RATECONTROL_VBR as u16;
         e.__bindgen_anon_2.TargetKbps = units - 1;
         e.__bindgen_anon_3.MaxKbps = units;
-        e.__bindgen_anon_1.InitialDelayInKB = 0;
-        e.BufferSizeInKB = 0;
+        e.__bindgen_anon_1.InitialDelayInKB = c.delay;
+        e.BufferSizeInKB = c.buffer;
     }
 }
 
@@ -814,7 +838,7 @@ pub struct QsvEncoder {
 }
 
 // The raw pointers in State point into its own boxes; the session is only used under the mutex
-// (the capture thread).
+// (the worker's thread, once the capture thread has opened it).
 unsafe impl Send for QsvEncoder {}
 unsafe impl Sync for QsvEncoder {}
 
@@ -920,6 +944,8 @@ impl QsvEncoder {
                 // The fastest preset where the GPU is weak, Sunshine's default ("medium") elsewhere.
                 target_usage: if old_igpu { MFX_TARGETUSAGE_BEST_SPEED as u16 } else { 4 },
                 mult,
+                buffer: 0,
+                delay: 0,
             };
             // A session per attempt: a failed Init can leave allocations behind.
             let (session, ver) = Session::open(api, Some(device))?;
@@ -949,8 +975,13 @@ impl QsvEncoder {
                         if m.LowPower == MFX_CODINGOPTION_OFF as u16 {
                             config.low_power = false;
                         }
-                        buf_kb = m.__bindgen_anon_1.__bindgen_anon_1.BufferSizeInKB as u32 * (m.BRCParamMultiplier.max(1) as u32);
-                        config.target_usage = m.__bindgen_anon_1.__bindgen_anon_1.TargetUsage;
+                        let e = &m.__bindgen_anon_1.__bindgen_anon_1;
+                        buf_kb = e.BufferSizeInKB as u32 * (m.BRCParamMultiplier.max(1) as u32);
+                        config.target_usage = e.TargetUsage;
+                        if e.BufferSizeInKB != 0 {
+                            let got = (e.BufferSizeInKB, e.__bindgen_anon_1.InitialDelayInKB, m.BRCParamMultiplier);
+                            (config.mult, config.buffer, config.delay) = reset_units(got, config.mult);
+                        }
                     }
                     let cap = (buf_kb as usize * 1000).max(w as usize * h as usize * 3 / 2).max(1 << 20);
                     let mut buf = vec![0u8; cap];
@@ -1039,16 +1070,19 @@ impl QsvEncoder {
         if st.resets_failed {
             return;
         }
-        st.config.kbps = kbps;
+        let was = std::mem::replace(&mut st.config.kbps, kbps);
+        st.params.vp.__bindgen_anon_1.mfx.BRCParamMultiplier = st.config.mult as u16;
         Params::set_rate(&mut st.params.vp, &st.config);
         let s = (st.session.api.enc_reset)(st.session.s, &mut st.params.vp);
         if s < 0 {
             st.resets_failed = true;
-            super::log(format!("qsv: 改码率失败（{}），之后保持 {} kbps", status_name(s), st.config.kbps));
+            st.config.kbps = was;
+            super::log(format!("qsv: 改码率到 {kbps} kbps 失败（{}），之后保持 {was} kbps", status_name(s)));
         }
     }
 
-    pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+    /// Encodes one picture and waits for it (on the worker's thread: worker.rs).
+    fn encode_picture(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let mut guard = self.state.lock().unwrap();
         let st = &mut *guard;
         let api = st.session.api;
@@ -1126,6 +1160,12 @@ impl QsvEncoder {
     }
 }
 
+impl super::worker::Blocking<ID3D11Texture2D> for QsvEncoder {
+    fn encode(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+        self.encode_picture(tex, capture_us)
+    }
+}
+
 impl Drop for QsvEncoder {
     fn drop(&mut self) {
         if self.trial.swap(false, Relaxed) {
@@ -1162,5 +1202,41 @@ pub fn describe() -> Vec<String> {
             Ok((_s, v)) => vec![format!("Intel QSV: API {}.{} ({})", v.0, v.1, a.path)],
             Err(e) => vec![format!("Intel QSV 不可用: {e:#} ({})", a.path)],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the runtime sets up at Init (Media SDK: SetDefaults, SyncCalculableToVideoParam):
+    /// two seconds of buffer, half full, at most what the level allows, cut down to units of its
+    /// own multiplier.
+    fn at_init(max_kbps: u32, level_kb: u32) -> (u16, u16, u16) {
+        let kb = (max_kbps / 4).min(level_kb);
+        let own = max_kbps.max(kb) / 0x1_0000 + 1;
+        ((kb / own) as u16, (kb / 2 / own) as u16, own as u16)
+    }
+
+    #[test]
+    fn a_reset_keeps_the_buffer_the_session_started_with() {
+        for kbps in [500, 10_000, 59_719, 65_535, 65_536, 99_532, 119_439, 240_000, 400_000, 800_000] {
+            for level_kb in [9_765, 30_000, 37_500] {
+                let got = at_init(kbps, level_kb);
+                let want = (kbps * 4u32).div_ceil(0xFFFF).max(1);
+                let (m, b, d) = reset_units(got, want);
+                assert_eq!((b as u32 * m, d as u32 * m), (got.0 as u32 * got.2 as u32, got.1 as u32 * got.2 as u32));
+                // The starting bitrate still fits the 16-bit fields.
+                assert!(kbps / m <= 0xFFFF, "{kbps}: units of {m}");
+            }
+        }
+        // The session of issue #4, 119439 kbps: units of 2 at Init.
+        assert_eq!(reset_units((14_928, 7_464, 2), 8), (8, 3_732, 1_866));
+    }
+
+    #[test]
+    fn a_buffer_only_the_runtimes_units_express_stays_in_them() {
+        assert_eq!(reset_units((1009, 503, 3), 8), (3, 1009, 503));
+        assert_eq!(reset_units((1000, 500, 0), 1), (1, 1000, 500));
     }
 }

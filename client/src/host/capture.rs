@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO};
 
 /// NV12 surfaces handed to the encoder in turn (an async encoder may still read the previous ones).
 const RING: usize = 6;
@@ -454,10 +454,8 @@ impl Capture {
         }
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         GetCursorInfo(&mut ci).ok()?;
-        if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
-            return None;
-        }
-        let key = ci.hCursor.0 as usize;
+        let cursor = super::mouse::visible(&ci)?;
+        let key = cursor.0 as usize;
         if self.pointer.shapes.len() > 64 {
             self.pointer.shapes.clear();
             self.pointer.rotated.clear();
@@ -466,7 +464,7 @@ impl Capture {
             .pointer
             .shapes
             .entry(key)
-            .or_insert_with(|| super::cursor::render(ci.hCursor, 1.0).map(Rc::new))
+            .or_insert_with(|| super::mouse::render(cursor, 1.0).map(Rc::new))
             .clone()?;
         let ux = ci.ptScreenPos.x - self.origin.0 - base.hot.0 as i32;
         let uy = ci.ptScreenPos.y - self.origin.1 - base.hot.1 as i32;

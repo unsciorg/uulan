@@ -173,7 +173,8 @@ typedef struct {
 /// frame `frame_id`; 2: encode, out[10] = atlas w, h (0: the whole capture with the full-size
 /// encoder), kbps, IDR, up to two atlas sizes to close first (w, h; 0 none), the atlas picture's
 /// QP (0: the encoder's rate control at kbps), then whether to call uulan_hs_region_estimate once
-/// the picture is with the encoder; 3: finish the pictures in flight first, then ask again.
+/// the picture is with the encoder; 3: finish the pictures in flight first, then ask again; 4: the
+/// pictures' planes are needed (y may be NULL until then): lock them, then ask again.
 uint8_t uulan_hs_region_plan(uint64_t id, const UulanNv12 *prev, const UulanNv12 *cur, uint16_t w, uint16_t h,
                              bool force_key, uint32_t kbps, uint64_t capture_us, uint32_t frame_id, bool busy,
                              uint32_t *out);

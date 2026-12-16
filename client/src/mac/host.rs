@@ -651,7 +651,9 @@ fn region_log(r: &mut Regions, now: u64) {
 /// packet was sent as frame `frame_id`; 2: encode, with `out` (9 values): the atlas width and
 /// height (0: the whole capture, full-size encoder), kbps, whether it must be an IDR, up to two
 /// atlas sizes to close first (width, height; 0 none), then the atlas picture's QP (0: the
-/// encoder's rate control at kbps); 3: finish the pictures in flight, then ask again.
+/// encoder's rate control at kbps); 3: finish the pictures in flight, then ask again; 4: the step
+/// takes the pictures themselves, which may still have no planes (NULL) until then: lock them,
+/// then ask again. (Locking a capture waits for the GPU to finish it, as the encoder does itself.)
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_plan(
     id: u64,
@@ -667,8 +669,8 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     out: *mut u32,
 ) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
-    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
-    let prev = UulanNv12::view(prev, w, h);
+    let has_prev = !prev.is_null();
+    let pictures = UulanNv12::view(prev, w, h).zip(UulanNv12::view(cur, w, h));
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
@@ -677,14 +679,15 @@ pub unsafe extern "C" fn uulan_hs_region_plan(
     }
     let now = uulan_core::net::now_us();
     region_log(r, now);
-    let step = match r.coder.as_mut().unwrap().begin(prev.is_some(), force_key, kbps, now, busy) {
+    let step = match r.coder.as_mut().unwrap().begin(has_prev, force_key, kbps, now, busy) {
         Some(step) => step,
         None => {
+            let Some((prev, cur)) = pictures else { return 4 };
             // Compared without the lock: the full-size encoder's output, landing meanwhile, takes
             // it to go out.
             let tiered = r.tiered;
             drop(g);
-            let plan = host_regions::analyze(tiered, prev.unwrap(), cur);
+            let plan = host_regions::analyze(tiered, prev, cur);
             g = c.regions.lock().unwrap();
             let Some(r) = g.as_mut() else { return 0 };
             let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };

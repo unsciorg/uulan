@@ -31,3 +31,5 @@ e51fdf6 fix(desktop): 被控 Mac 的画面缩小后，控制端的鼠标指针�
 ede3425 feat(windows): Windows 控制端可选「HEVC 局部更新」，被控端只发变化的区域，4K 高帧率更流畅（@EdwinHu-OvO，#22）
 752e984 feat(mac): Mac 被控端支持 HEVC 局部更新，只编码变化的区域，M4 上 4K 可达 110 帧以上（@EdwinHu-OvO，#22）
 f7b592d perf(desktop): 局部更新认得出重复文字的移动，代码、表格、网页滚动不再整片重发
+d2675f6 fix: 开着 Tailscale 等 VPN 时，也能找到局域网里的电脑（@loosheng，#21）
+c6e5615 chore(release): PR #21 的整理提交

@@ -16,6 +16,9 @@
 //! (UHR1, one atlas size and a 16 px grid, is the contributor's first version: still parsed.)
 use crate::proto::{Reader, Writer};
 use std::collections::HashMap;
+use std::ops::Range;
+#[cfg(target_vendor = "apple")]
+use std::sync::Mutex;
 
 /// Hello stream-capability bits (see `net::hello`): region updates, and in seven atlas sizes.
 pub const CAP_REGIONS: u32 = 8;
@@ -352,6 +355,104 @@ impl<'a> Nv12<'a> {
     }
 }
 
+/// Parts [`split`] makes: more take longer to start than they save (the pictures are read from
+/// memory at its speed, and the encoder right after wants the cores too).
+const PARTS: usize = 6;
+
+/// `f` for the ranges `0..n` splits into, the results in order. On a Mac (the only host that
+/// analyzes pictures) on the system's thread pool: a capture waits for this before it is encoded.
+fn split<T: Send>(n: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    let parts = PARTS.min(n).max(1);
+    let part = |i: usize| f(i * n / parts..(i + 1) * n / parts);
+    #[cfg(target_vendor = "apple")]
+    if parts > 1 {
+        let out: Vec<Mutex<Option<T>>> = (0..parts).map(|_| Mutex::new(None)).collect();
+        apply(parts, &|i: usize| *out[i].lock().unwrap() = Some(part(i)));
+        return out
+            .into_iter()
+            .map(|v| v.into_inner().unwrap().unwrap())
+            .collect();
+    }
+    (0..parts).map(part).collect()
+}
+
+/// libdispatch's parallel loop: `f(0)` to `f(n - 1)`, here and on the pool's threads.
+#[cfg(target_vendor = "apple")]
+fn apply<F: Fn(usize) + Sync>(n: usize, f: &F) {
+    use std::ffi::c_void;
+    extern "C" {
+        fn dispatch_apply_f(
+            n: usize,
+            queue: *const c_void,
+            context: *const c_void,
+            work: extern "C" fn(*const c_void, usize),
+        );
+    }
+    extern "C" fn one<F: Fn(usize) + Sync>(f: *const c_void, i: usize) {
+        // SAFETY: the `f` below, which outlives the loop.
+        unsafe { (*(f as *const F))(i) }
+    }
+    // SAFETY: no queue is DISPATCH_APPLY_AUTO; it returns once every call has.
+    unsafe {
+        dispatch_apply_f(
+            n,
+            std::ptr::null(),
+            f as *const F as *const c_void,
+            one::<F>,
+        )
+    }
+}
+
+/// The 32 px blocks that changed, in raster order. Compared a row of the picture at a time, as it
+/// lies in memory.
+fn changed(prev: Nv12, cur: Nv12) -> Vec<Rect> {
+    let (w, h) = (cur.width, cur.height);
+    let mark = |a: &[u8], b: &[u8], differ: &mut [bool]| {
+        if a != b {
+            for ((a, b), d) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(differ) {
+                *d |= a != b;
+            }
+        }
+    };
+    split(h.div_ceil(BLOCK), |bands| {
+        let mut out = Vec::new();
+        let mut differ = vec![false; w.div_ceil(BLOCK)];
+        for y in bands.map(|band| band * BLOCK) {
+            let end = (y + BLOCK).min(h);
+            differ.fill(false);
+            for row in y..end {
+                mark(
+                    &cur.y[row * cur.ys..][..w],
+                    &prev.y[row * prev.ys..][..w],
+                    &mut differ,
+                );
+            }
+            for row in y / 2..end / 2 {
+                mark(
+                    &cur.uv[row * cur.uvs..][..w],
+                    &prev.uv[row * prev.uvs..][..w],
+                    &mut differ,
+                );
+            }
+            for x in differ
+                .iter()
+                .enumerate()
+                .filter(|(_, &d)| d)
+                .map(|(i, _)| i * BLOCK)
+            {
+                out.push(Rect {
+                    x: x as u16,
+                    y: y as u16,
+                    w: (w - x).min(BLOCK) as u16,
+                    h: (end - y) as u16,
+                });
+            }
+        }
+        out
+    })
+    .concat()
+}
+
 /// The most move vectors tried per picture (the one moving the most blocks first).
 const VECTORS: usize = 3;
 /// Samples that look for the nearest place with their content, per picture.
@@ -403,10 +504,8 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
         same.then_some(d)
     };
     let norm = |(dx, dy): (i32, i32)| (dx.unsigned_abs() + dy.unsigned_abs()) as usize;
-    let rows = || (0..prev.height.saturating_sub(11)).step_by(13);
-    let cols = || (0..prev.width.saturating_sub(15)).step_by(13);
-    // Every sample of `cur` in the changes, in order.
-    let each = |f: &mut dyn FnMut(usize, usize)| {
+    // Every sample of `cur` in the changes `dirty`, in order.
+    let each = |dirty: &[Rect], f: &mut dyn FnMut(usize, usize)| {
         for r in dirty {
             let (x0, y0) = (r.x as usize, r.y as usize);
             for y in ((y0.div_ceil(11) * 11)..(y0 + r.h as usize).min(cur.height.saturating_sub(11))).step_by(11) {
@@ -418,56 +517,93 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
     };
     // The buffers stay with the thread (an encoder's): fresh ones each picture fault pages in.
     thread_local! {
-        static BUFFERS: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = Default::default();
+        static BUFFERS: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = Default::default();
     }
-    let (mut table, mut start, mut places) = BUFFERS.take();
-    // The last sample of `prev` with each content (y << 16 | x).
+    let (mut table, mut index) = BUFFERS.take();
+    // The samples of `prev` in raster order: content, place (y << 16 | x).
+    let known: Vec<Vec<(usize, u32)>> =
+        split(prev.height.saturating_sub(11).div_ceil(13), |rows| {
+            let mut out = Vec::with_capacity(rows.len() * prev.width.div_ceil(13));
+            for y in rows.map(|row| row * 13) {
+                for x in (0..prev.width.saturating_sub(15)).step_by(13) {
+                    if let Some(k) = hash(prev, x, y) {
+                        out.push((k, ((y as u32) << 16) | x as u32));
+                    }
+                }
+            }
+            out
+        });
+    // The last one with each content.
     table.clear();
     table.resize(65536, u32::MAX);
-    for y in rows() {
-        for x in cols() {
-            if let Some(k) = hash(prev, x, y) {
-                table[k] = ((y as u32) << 16) | x as u32;
-            }
-        }
+    for &(k, p) in known.iter().flatten() {
+        table[k] = p;
     }
     let mut far = HashMap::<(i32, i32), usize>::new();
     let mut samples = 0;
-    each(&mut |x, y| {
-        samples += 1;
-        let Some(k) = hash(cur, x, y) else { return };
-        if let Some(d) = (table[k] != u32::MAX).then(|| vector(x, y, table[k])).flatten() {
-            *far.entry(d).or_default() += 1;
+    for (votes, n) in split(dirty.len(), |part| {
+        let mut votes = HashMap::<(i32, i32), usize>::new();
+        let mut n = 0;
+        each(&dirty[part], &mut |x, y| {
+            n += 1;
+            let Some(k) = hash(cur, x, y) else { return };
+            if let Some(d) = (table[k] != u32::MAX)
+                .then(|| vector(x, y, table[k]))
+                .flatten()
+            {
+                *votes.entry(d).or_default() += 1;
+            }
+        });
+        (votes, n)
+    }) {
+        samples += n;
+        for (d, n) in votes {
+            *far.entry(d).or_default() += n;
         }
-    });
+    }
     let found: usize = far.values().sum();
     let scattered = found >= 32 && far.values().max().is_some_and(|&n| n * 2 < found);
     let mut near = HashMap::<(i32, i32), usize>::new();
     if scattered {
-        // Every sample of `prev` by content, each content's in raster order: k's are
-        // places[start[k]..start[k + 1]].
-        start.clear();
-        start.resize(65538, 0);
-        for y in rows() {
-            for x in cols() {
-                if let Some(k) = hash(prev, x, y) {
-                    start[k + 2] += 1;
-                }
+        // The samples to look for, and the places with the content of any of them, by content (in
+        // the order first looked for), each content's in raster order: the i-th's are
+        // places[start[i]..start[i + 1]].
+        let every = (samples / NEAR_SAMPLES).max(1);
+        let mut n = 0;
+        let mut some = Vec::new();
+        index.clear();
+        index.resize(65536, u32::MAX);
+        let mut contents = 0;
+        each(dirty, &mut |x, y| {
+            n += 1;
+            if n % every != 0 {
+                return;
             }
-        }
-        for k in 2..start.len() {
-            start[k] += start[k - 1];
-        }
-        places.clear();
-        places.resize(start[65537] as usize, 0);
-        for y in rows() {
-            for x in cols() {
-                if let Some(k) = hash(prev, x, y) {
-                    let at = &mut start[k + 1];
-                    places[*at as usize] = ((y as u32) << 16) | x as u32;
-                    *at += 1;
-                }
+            let Some(k) = hash(cur, x, y) else { return };
+            if index[k] == u32::MAX {
+                index[k] = contents;
+                contents += 1;
             }
+            some.push((x, y, index[k] as usize));
+        });
+        let hits = split(known.len(), |part| {
+            let known = known[part].iter().flatten();
+            known
+                .filter_map(|&(k, p)| (index[k] != u32::MAX).then_some((index[k] as usize, p)))
+                .collect::<Vec<_>>()
+        })
+        .concat();
+        let mut start = vec![0; contents as usize + 2];
+        for &(i, _) in &hits {
+            start[i + 2] += 1;
+        }
+        for i in 2..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut places = vec![0; hits.len()];
+        for (i, p) in hits {
+            places[start[i + 1]] = p;
+            start[i + 1] += 1;
         }
         // The nearest place in `list` with the content at (x, y): sample rows nearest first, in
         // each the places nearest first, at most 6 rows up and down and 8 places compared.
@@ -519,20 +655,17 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
             }
             best
         };
-        let every = (samples / NEAR_SAMPLES).max(1);
-        let mut n = 0;
-        each(&mut |x, y| {
-            n += 1;
-            if n % every != 0 {
-                return;
-            }
-            let Some(k) = hash(cur, x, y) else { return };
-            if let Some(d) = nearest(x, y, &places[start[k] as usize..start[k + 1] as usize]) {
-                *near.entry(d).or_default() += 1;
-            }
-        });
+        for d in split(some.len(), |part| {
+            let find =
+                |&(x, y, i): &(usize, usize, usize)| nearest(x, y, &places[start[i]..start[i + 1]]);
+            some[part].iter().filter_map(find).collect::<Vec<_>>()
+        })
+        .concat()
+        {
+            *near.entry(d).or_default() += 1;
+        }
     }
-    BUFFERS.set((table, start, places));
+    BUFFERS.set((table, index));
     let top = |votes: HashMap<(i32, i32), usize>| {
         let mut v: Vec<_> = votes.into_iter().filter(|&(_, n)| n >= 2).collect();
         v.sort_unstable_by_key(|&(d, n)| (std::cmp::Reverse(n), norm(d), d));
@@ -549,9 +682,8 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
     }
     // Ranked by the blocks they move, of up to 256 changed ones.
     let step = (dirty.len() / 256).max(1);
-    let mut ranked: Vec<((i32, i32), usize)> = candidates
-        .into_iter()
-        .map(|d| {
+    let mut ranked = split(candidates.len(), |part| {
+        let moved = |&d: &(i32, i32)| {
             let moved = dirty
                 .iter()
                 .step_by(step)
@@ -561,9 +693,11 @@ fn motion(prev: Nv12, cur: Nv12, dirty: &[Rect]) -> Vec<(i32, i32)> {
                 })
                 .count();
             (d, moved)
-        })
-        .filter(|&(_, moved)| moved > 0)
-        .collect();
+        };
+        candidates[part].iter().map(moved).collect::<Vec<_>>()
+    })
+    .concat();
+    ranked.retain(|&(_, moved)| moved > 0);
     ranked.sort_unstable_by_key(|&(d, moved)| (std::cmp::Reverse(moved), norm(d), d));
     let most = ranked.first().map_or(0, |&(_, m)| m);
     ranked.into_iter().take(VECTORS).filter(|&(_, m)| m * 8 >= most).map(|(d, _)| d).collect()
@@ -685,20 +819,7 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
         return None;
     }
     let (w, h) = (cur.width, cur.height);
-    let mut dirty = Vec::new();
-    for y in (0..h).step_by(BLOCK) {
-        for x in (0..w).step_by(BLOCK) {
-            let dst = Rect {
-                x: x as u16,
-                y: y as u16,
-                w: (w - x).min(BLOCK) as u16,
-                h: (h - y).min(BLOCK) as u16,
-            };
-            if !cur.matches(prev, dst, x, y) {
-                dirty.push(dst);
-            }
-        }
-    }
+    let mut dirty = changed(prev, cur);
     if dirty.is_empty() {
         return Some(Plan::plain(Route::Still));
     }
@@ -717,13 +838,20 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
         })
     };
     if !vectors.is_empty() {
-        dirty.retain(|&dst| {
-            if let Some(m) = shifted(dst) {
+        let found = split(dirty.len(), |part| {
+            dirty[part]
+                .iter()
+                .map(|&dst| shifted(dst))
+                .collect::<Vec<_>>()
+        })
+        .concat();
+        let mut found = found.into_iter();
+        dirty.retain(|_| match found.next().flatten() {
+            Some(m) => {
                 merge(&mut plan.moves, m);
                 false
-            } else {
-                true
             }
+            None => true,
         });
         vertical(&mut plan.moves);
     }
@@ -751,27 +879,34 @@ fn plan_regions(prev: Nv12, cur: Nv12, tiered: bool) -> Option<Plan> {
         let mut fringe = Vec::new();
         let mut extra = Vec::new();
         // Visit in raster order so both lists can be merged without sorting.
-        for band in dirty.chunk_by(|a, b| a.y == b.y) {
-            for y in (band[0].y..band[0].y + band[0].h).step_by(fine) {
-                for r in band {
-                    for x in (r.x..r.x + r.w).step_by(fine) {
-                        let dst = Rect {
-                            x,
-                            y,
-                            w: (r.x + r.w - x).min(fine as u16),
-                            h: (r.y + r.h - y).min(fine as u16),
-                        };
-                        if cur.matches(prev, dst, x as usize, y as usize) {
-                            continue;
-                        }
-                        if let Some(m) = shifted(dst) {
-                            merge(&mut extra, m);
-                        } else {
-                            fringe.push(dst);
+        let bands: Vec<&[Rect]> = dirty.chunk_by(|a, b| a.y == b.y).collect();
+        for (moved, left) in split(bands.len(), |part| {
+            let (mut moved, mut left) = (Vec::new(), Vec::new());
+            for band in &bands[part] {
+                for y in (band[0].y..band[0].y + band[0].h).step_by(fine) {
+                    for r in *band {
+                        for x in (r.x..r.x + r.w).step_by(fine) {
+                            let dst = Rect {
+                                x,
+                                y,
+                                w: (r.x + r.w - x).min(fine as u16),
+                                h: (r.y + r.h - y).min(fine as u16),
+                            };
+                            if cur.matches(prev, dst, x as usize, y as usize) {
+                                continue;
+                            }
+                            match shifted(dst) {
+                                Some(m) => merge(&mut moved, m),
+                                None => left.push(dst),
+                            }
                         }
                     }
                 }
             }
+            (moved, left)
+        }) {
+            extra.extend(moved);
+            fringe.extend(left);
         }
         vertical(&mut extra);
         let original = plan.moves.len();

@@ -9,7 +9,7 @@ use crate::net::now_us;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::{w, GUID, Interface};
 use windows::Win32::Foundation::HMODULE;
@@ -1147,8 +1147,8 @@ impl NvencEncoder {
         }
     }
 
-    /// Encodes one picture and waits for it (the worker's thread: see [`NvencWorker`]).
-    fn encode(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+    /// Encodes one picture and waits for it (on the worker's thread: worker.rs).
+    fn encode_picture(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         let t0 = Instant::now();
         let submit_us = now_us();
@@ -1292,95 +1292,9 @@ pub fn mark_broken() {
     BROKEN.store(true, Relaxed);
 }
 
-/// Encodes on its own thread, one picture in flight. Encoding on the capture thread made the
-/// capture wait for it: at 4K a P2 picture takes ~8.5 ms, just over a 120 Hz refresh, so every
-/// other one was missed and the stream ran at 60 fps (measured on an RTX 4060 Laptop; 120 fps
-/// with the worker). The capture's texture ring outlives the one picture held here.
-pub struct NvencWorker {
-    nv: Arc<NvencEncoder>,
-    pipe: Arc<Pipe>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[derive(Default)]
-struct PipeState {
-    job: Option<(ID3D11Texture2D, u64)>,
-    busy: bool,
-    stop: bool,
-    error: Option<String>,
-}
-
-#[derive(Default)]
-struct Pipe {
-    state: Mutex<PipeState>,
-    cv: Condvar,
-}
-
-impl NvencWorker {
-    pub fn new(nv: NvencEncoder) -> Result<Self> {
-        let nv = Arc::new(nv);
-        let pipe = Arc::new(Pipe::default());
-        let (enc, p) = (nv.clone(), pipe.clone());
-        let thread = std::thread::Builder::new().name("host-nvenc".into()).spawn(move || loop {
-            let mut st = p.state.lock().unwrap();
-            while st.job.is_none() && !st.stop {
-                st = p.cv.wait(st).unwrap();
-            }
-            if st.stop {
-                return;
-            }
-            let (tex, t) = st.job.take().unwrap();
-            drop(st);
-            let result = enc.encode(&tex, t);
-            drop(tex);
-            let mut st = p.state.lock().unwrap();
-            st.busy = false;
-            if let Err(e) = result {
-                st.error = Some(format!("{e:#}"));
-            }
-            p.cv.notify_all();
-        })?;
-        Ok(Self { nv, pipe, thread: Some(thread) })
-    }
-
-    /// Whether the picture before has been encoded (waits up to `d` for it).
-    pub fn wait_ready(&self, d: std::time::Duration) -> bool {
-        let st = self.pipe.state.lock().unwrap();
-        let (st, _) = self.pipe.cv.wait_timeout_while(st, d, |s| s.busy && s.error.is_none()).unwrap();
-        !st.busy || st.error.is_some()
-    }
-
-    /// Hands the picture to the worker; an error is the previous picture's.
-    pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
-        let mut st = self.pipe.state.lock().unwrap();
-        if let Some(e) = st.error.take() {
-            bail!("{e}");
-        }
-        if st.busy {
-            bail!("nvenc: a picture is still being encoded");
-        }
-        st.busy = true;
-        st.job = Some((tex.clone(), capture_us));
-        self.pipe.cv.notify_all();
-        Ok(())
-    }
-
-    pub fn request_keyframe(&self) {
-        self.nv.request_keyframe();
-    }
-
-    pub fn set_rate(&self, fps: u32, kbps: u32) {
-        self.nv.set_rate(fps, kbps);
-    }
-}
-
-impl Drop for NvencWorker {
-    fn drop(&mut self) {
-        self.pipe.state.lock().unwrap().stop = true;
-        self.pipe.cv.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+impl super::worker::Blocking<ID3D11Texture2D> for NvencEncoder {
+    fn encode(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
+        self.encode_picture(tex, capture_us)
     }
 }
 

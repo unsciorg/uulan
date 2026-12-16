@@ -82,7 +82,7 @@ enum VTSession {
         }
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: kbps * 1000))
         set(kVTCompressionPropertyKey_DataRateLimits, dataRateLimits(kbps))
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, expectedFrameRate(fps))
         // Explicit long GOP (60,000 frames) so VT does NOT emit unrequested ~120-frame (2.5 s) IDRs.
         // (Setting 0 lets VT choose its own default ~120-frame interval!)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 60_000))
@@ -108,6 +108,15 @@ enum VTSession {
         let capBytes = Int(Int64(kbps) * 1000 * 135 / 1600)
         return [NSNumber(value: capBytes), NSNumber(value: 0.5)] as CFArray
     }
+
+    /// A new frame rate, between pictures, without an IDR.
+    static func setFps(_ session: VTCompressionSession, _ fps: Int) {
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: expectedFrameRate(fps))
+    }
+
+    /// At least 60: told of less, the encoder takes its time (a 4K picture up to 23 ms instead of
+    /// 12 at 30 fps). Its rate control goes by the timestamps, so the bitrate stays the same.
+    private static func expectedFrameRate(_ fps: Int) -> NSNumber { NSNumber(value: max(60, fps)) }
 
     /// A new average rate, between pictures, without an IDR.
     static func setRate(_ session: VTCompressionSession, from old: Int, to kbps: Int) {

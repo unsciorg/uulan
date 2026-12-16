@@ -35,6 +35,10 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Fractional pacing: a token bucket (frames allowed now) and when it was last topped up.
     private var paceTokens = 0.0
     private var paceLastUs: UInt64 = 0
+    /// The capture pacing left out last, unless another came since: what the screen shows if it
+    /// stops changing there.
+    private var skipped: (CVPixelBuffer, CMTime, UInt64)?
+    private var skips: UInt64 = 0
     private var sessionEpoch: UInt64 = 0
     private var reemitScheduled = false
     /// The display being captured, to start again on after the stream stops (a display that
@@ -167,7 +171,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             cfg.colorSpaceName = CGColorSpace.sRGB
             cfg.showsCursor = showCursor
-            cfg.queueDepth = 6   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR
+            cfg.queueDepth = 7   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR + 1 skipped
             cfg.capturesAudio = audio
             if audio {
                 cfg.sampleRate = P.audioRate
@@ -189,6 +193,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
             paceLastUs = 0
             lastPixelBuffer = nil
+            skipped = nil
             lastFrameArrivalUs = 0
             lastSubmittedPts = .invalid
             reemitScheduled = false
@@ -295,6 +300,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lock.lock()
             let s = self.stream
             self.lastPixelBuffer = nil   // old size; never re-emit it to the new encoder
+            self.skipped = nil
             self.lock.unlock()
             guard let cfg = self.streamConfig else { return }
             cfg.width = width
@@ -368,6 +374,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = stream
         stream = nil
         lastPixelBuffer = nil
+        skipped = nil
         lastFrameArrivalUs = 0
         lastSubmittedPts = .invalid
         pacingIntervalUs = 0
@@ -408,8 +415,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let arrivalUs = Clock.nowUs()
         var captureUs = arrivalUs
         if let dt = info[.displayTime] as? UInt64 { captureUs = min(arrivalUs, Clock.machToUs(dt)) }
-        let delay = arrivalUs > captureUs ? arrivalUs - captureUs : 0
-        var pts = CMSampleBufferGetPresentationTimeStamp(sb)
+        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
 
         lock.lock()
         if pacingIntervalUs > 0 {
@@ -422,18 +428,40 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             paceTokens = min(2, paceTokens + refill)
             paceLastUs = arrivalUs
             if paceTokens < 1 - 500 / interval {
+                // The last one before the screen goes still has no next frame to make up for it:
+                // sent after all if none comes within a refresh and a half.
+                skipped = (pb, pts, captureUs)
+                skips &+= 1
+                let n = skips, wait = 1_500_000 / max(displayHz, 1)
                 lock.unlock()
+                queue.asyncAfter(deadline: .now() + .microseconds(wait)) { [weak self] in self?.sendSkipped(n) }
                 return
             }
             paceTokens -= 1
         }
+        skipped = nil
+        deliverLocked(pb, pts: pts, captureUs: captureUs, arrivalUs: arrivalUs)
+    }
+
+    /// On `queue`: the capture left out as number `n`, if it is still the newest.
+    private func sendSkipped(_ n: UInt64) {
+        lock.lock()
+        guard n == skips, let (pb, pts, captureUs) = skipped else { lock.unlock(); return }
+        skipped = nil
+        paceTokens = max(0, paceTokens - 1)
+        deliverLocked(pb, pts: pts, captureUs: captureUs, arrivalUs: Clock.nowUs())
+    }
+
+    /// With `lock` held, which it releases: `pb` is the newest picture, handed on.
+    private func deliverLocked(_ pb: CVPixelBuffer, pts wanted: CMTime, captureUs: UInt64, arrivalUs: UInt64) {
+        var pts = wanted
         lastPixelBuffer = pb
         lastFrameArrivalUs = arrivalUs
         if lastSubmittedPts.isValid && CMTimeCompare(pts, lastSubmittedPts) <= 0 {
             pts = CMTimeAdd(lastSubmittedPts, CMTime(value: 1, timescale: 1000))
         }
         lastSubmittedPts = pts
-        delaySampler.record(delay)
+        delaySampler.record(arrivalUs > captureUs ? arrivalUs - captureUs : 0)
         lock.unlock()
 
         onFrame(pb, pts, captureUs)
@@ -506,6 +534,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         self.stream = nil
         lastPixelBuffer = nil
+        skipped = nil
         lastFrameArrivalUs = 0
         let epoch = sessionEpoch
         lock.unlock()
@@ -578,6 +607,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         pacingIntervalUs = fractional ? 1_000_000 / UInt64(fps) : 0
         paceLastUs = 0
         lastPixelBuffer = nil
+        skipped = nil
         lastFrameArrivalUs = 0
         lock.unlock()
         let secs = Double(Clock.nowUs() &- since) / 1e6

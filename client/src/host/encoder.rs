@@ -9,6 +9,7 @@
 //! thread only submits a frame when the encoder has asked for one, so it always gets the newest
 //! picture instead of a queue of stale ones.
 
+use super::worker::Worker;
 use crate::net::now_us;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
@@ -74,8 +75,8 @@ struct Inner {
 }
 
 enum Backend {
-    Nvenc(super::nvenc::NvencWorker),
-    Qsv(Box<super::qsv::QsvEncoder>),
+    Nvenc(Worker<super::nvenc::NvencEncoder, ID3D11Texture2D>),
+    Qsv(Worker<super::qsv::QsvEncoder, ID3D11Texture2D>),
     Mft(MftEncoder),
     Soft(SoftEncoder),
 }
@@ -380,7 +381,7 @@ impl Encoder {
                     let chroma_444 = nv.chroma_444;
                     let name = nv.name.clone();
                     return Ok(Encoder {
-                        backend: Backend::Nvenc(super::nvenc::NvencWorker::new(nv)?),
+                        backend: Backend::Nvenc(Worker::new(nv, "host-nvenc")?),
                         width: w,
                         height: h,
                         hevc,
@@ -420,7 +421,7 @@ impl Encoder {
                 Ok(q) => {
                     let (hevc, name) = (q.hevc, q.name.clone());
                     return Ok(Encoder {
-                        backend: Backend::Qsv(Box::new(q)),
+                        backend: Backend::Qsv(Worker::new(q, "host-qsv")?),
                         width: w,
                         height: h,
                         hevc,
@@ -608,7 +609,8 @@ impl Encoder {
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
             Backend::Nvenc(n) => n.wait_ready(d),
-            Backend::Qsv(_) | Backend::Soft(_) => true,
+            Backend::Qsv(q) => q.wait_ready(d),
+            Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -637,8 +639,8 @@ impl Encoder {
 
     pub fn request_keyframe(&self) {
         match &self.backend {
-            Backend::Nvenc(n) => n.request_keyframe(),
-            Backend::Qsv(q) => q.request_keyframe(),
+            Backend::Nvenc(n) => n.enc.request_keyframe(),
+            Backend::Qsv(q) => q.enc.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
         }
@@ -646,8 +648,8 @@ impl Encoder {
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
-            Backend::Nvenc(n) => n.set_rate(fps, kbps),
-            Backend::Qsv(q) => q.set_rate(fps, kbps),
+            Backend::Nvenc(n) => n.enc.set_rate(fps, kbps),
+            Backend::Qsv(q) => q.enc.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {
