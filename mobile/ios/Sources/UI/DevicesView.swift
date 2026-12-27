@@ -10,6 +10,8 @@ private struct ConnectTarget: Identifiable {
     let displays: [DiscoveredDisplay]
     let initialDisplayId: UInt32
     let savedPassword: String
+    /// Why it can't take a second screen now, or nil.
+    var noSecondScreen: String?
 }
 
 struct DevicesView: View {
@@ -21,18 +23,20 @@ struct DevicesView: View {
     @State private var showManualPassword = false
     @State private var selectedTarget: ConnectTarget?
 
+    private let labels = MobileBridge.secondScreenLabels
+
     private var currentPreset: ConnectionPreset? {
         let s = appState.connectionSettings
-        if s.resolution == .r1080 && s.fps == 60 && s.quality == .high && s.codec == .h264 && !s.chroma444 {
+        if s.fps == 60 && s.quality == .smooth && s.codec == .auto && !s.chroma444 {
             return .officeSmooth
         }
-        if s.resolution == .r1440 && s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
+        if s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
             return .balanced120
         }
-        if s.resolution == .native && s.fps == 144 && s.quality == .original && s.codec == .auto && !s.chroma444 {
+        if s.fps == 144 && s.quality == .original && s.codec == .auto && !s.chroma444 {
             return .gaming144
         }
-        if s.resolution == .r1440 && s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 == hevc444Supported() {
+        if s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 == hevc444Supported() {
             return .crispText444
         }
         return nil
@@ -126,17 +130,20 @@ struct DevicesView: View {
 
             Toggle("记住密码", isOn: $rememberManualPassword)
 
-            Button {
-                appState.connect(
-                    rawAddress: manualAddress,
-                    password: manualPassword,
-                    rememberPassword: rememberManualPassword
-                )
-            } label: {
-                Label("直连设备", systemImage: "play.fill")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 10) {
+                Button {
+                    connectManually(secondScreen: nil)
+                } label: {
+                    useLabel(labels.control, icon: "hand.tap")
+                }
+                .buttonStyle(.borderedProminent)
+                Button {
+                    connectManually(secondScreen: appState.usualSecondScreen)
+                } label: {
+                    useLabel(labels.screen, icon: "rectangle.split.2x1")
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
             .disabled(
                 manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || manualPassword.isEmpty
@@ -147,6 +154,24 @@ struct DevicesView: View {
         } footer: {
             Text("仅限可信局域网直连，不经过中转服务器。")
         }
+    }
+
+    /// Not a Label: a list tints its icon, which can't be seen on the filled button.
+    private func useLabel(_ text: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+            Text(text)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func connectManually(secondScreen: SecondScreenUse?) {
+        appState.connect(
+            rawAddress: manualAddress,
+            password: manualPassword,
+            rememberPassword: rememberManualPassword,
+            secondScreen: secondScreen
+        )
     }
 
     private var presetsSection: some View {
@@ -216,7 +241,8 @@ struct DevicesView: View {
                             os: host.os,
                             displays: host.displays,
                             initialDisplayId: saved?.displayId ?? 0,
-                            savedPassword: saved?.password ?? ""
+                            savedPassword: saved?.password ?? "",
+                            noSecondScreen: host.noSecondScreen
                         )
                     } label: {
                         HStack(spacing: 12) {
@@ -269,6 +295,7 @@ struct DevicesView: View {
                 let native = discMatch?.displays.first(where: { $0.id == item.displayId })
                     ?? discMatch?.displays.first(where: { $0.main })
                     ?? discMatch?.displays.first
+                let asScreen = appState.wasScreen(of: item.addr, port: item.port)
                 HStack(spacing: 8) {
                     Button {
                         if !item.password.isEmpty {
@@ -277,7 +304,8 @@ struct DevicesView: View {
                                 password: item.password,
                                 displayId: item.displayId,
                                 nativeSize: native.map { ($0.width, $0.height) },
-                                rememberPassword: true
+                                rememberPassword: true,
+                                secondScreen: asScreen ? appState.usualSecondScreen : nil
                             )
                         } else {
                             selectedTarget = ConnectTarget(
@@ -287,7 +315,8 @@ struct DevicesView: View {
                                 os: item.os,
                                 displays: discMatch?.displays ?? [],
                                 initialDisplayId: item.displayId,
-                                savedPassword: ""
+                                savedPassword: "",
+                                noSecondScreen: discMatch?.noSecondScreen
                             )
                         }
                     } label: {
@@ -304,7 +333,7 @@ struct DevicesView: View {
                             }
                             Spacer()
                             if !item.password.isEmpty {
-                                Text("一键直连")
+                                Text(asScreen ? "一键当副屏" : "一键直连")
                                     .font(.caption)
                                     .foregroundStyle(Color.accentColor)
                             } else {
@@ -324,7 +353,8 @@ struct DevicesView: View {
                             os: item.os,
                             displays: discMatch?.displays ?? [],
                             initialDisplayId: item.displayId,
-                            savedPassword: item.password
+                            savedPassword: item.password,
+                            noSecondScreen: discMatch?.noSecondScreen
                         )
                     } label: {
                         Image(systemName: "slider.horizontal.3")
@@ -333,7 +363,7 @@ struct DevicesView: View {
                             .padding(6)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("调整参数连接")
+                    .accessibilityLabel("选择怎么连接")
                 }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
@@ -356,6 +386,7 @@ private struct ConnectSheet: View {
     @State private var rememberPassword = true
     @State private var selectedDisplayId: UInt32
     @State private var settings: UulanConnectionSettings
+    @State private var asScreen: Bool
 
     init(appState: AppState, target: ConnectTarget) {
         self.appState = appState
@@ -365,15 +396,27 @@ private struct ConnectSheet: View {
         let mainId = savedId ?? target.displays.first(where: { $0.main })?.id ?? target.displays.first?.id ?? 0
         self._selectedDisplayId = State(initialValue: mainId)
         self._settings = State(initialValue: appState.connectionSettings)
+        self._asScreen = State(initialValue: target.noSecondScreen == nil && appState.wasScreen(of: target.address, port: target.port))
+    }
+
+    /// The chosen display's size, if known.
+    private var selectedNative: (width: Int, height: Int)? {
+        target.displays.first(where: { $0.id == selectedDisplayId }).map { ($0.width, $0.height) }
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    UseChoice(asScreen: $asScreen, unavailable: target.noSecondScreen)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+
                 Section("目标设备") {
                     LabeledContent("名称", value: target.title)
                     LabeledContent("地址", value: target.port == 47800 ? target.address : "\(target.address):\(target.port)")
-                    if target.displays.count > 1 {
+                    if target.displays.count > 1 && !asScreen {
                         Picker("显示器", selection: $selectedDisplayId) {
                             ForEach(target.displays) { d in
                                 Text("\(d.name.isEmpty ? "显示器 \(d.id)" : d.name) (\(d.width)×\(d.height))")
@@ -391,11 +434,6 @@ private struct ConnectSheet: View {
                 }
 
                 Section("本次连接画质") {
-                    Picker("分辨率", selection: $settings.resolution) {
-                        ForEach(UulanResolution.allCases) { r in
-                            Text(r.label).tag(r)
-                        }
-                    }
                     Picker("帧率", selection: $settings.fps) {
                         ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
                             Text("\(f) fps").tag(f)
@@ -403,7 +441,7 @@ private struct ConnectSheet: View {
                     }
                     Picker("画质", selection: $settings.quality) {
                         ForEach(UulanQuality.allCases) { q in
-                            Text(q == .custom ? "自定义（\(settings.customMbps) Mbit/s）" : q.label).tag(q)
+                            Text(settings.qualityLabel(q, native: selectedNative)).tag(q)
                         }
                     }
                     if settings.quality == .custom {
@@ -445,9 +483,16 @@ private struct ConnectSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Toggle("声音", isOn: $settings.audio)
-                    Toggle("剪贴板同步", isOn: $settings.clipboard)
-                    Toggle("光标画进视频", isOn: $settings.cursorInVideo)
+                    if !asScreen {
+                        Toggle("声音", isOn: $settings.audio)
+                        Toggle("剪贴板同步", isOn: $settings.clipboard)
+                        Toggle("光标画进视频", isOn: $settings.cursorInVideo)
+                        Picker("传输分辨率上限", selection: $settings.maxResolution) {
+                            ForEach(UulanResolution.allCases) { r in
+                                Text(r.label).tag(r)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("连接到 \(target.title)")
@@ -457,9 +502,8 @@ private struct ConnectSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("连接") {
-                        let disp = target.displays.first(where: { $0.id == selectedDisplayId })
-                        let native = disp.map { ($0.width, $0.height) }
+                    Button(asScreen ? "开始当副屏" : "连接") {
+                        let native = selectedNative
                         dismiss()
                         appState.connect(
                             rawAddress: "\(target.address):\(target.port)",
@@ -467,7 +511,8 @@ private struct ConnectSheet: View {
                             displayId: selectedDisplayId,
                             nativeSize: native,
                             rememberPassword: rememberPassword,
-                            overrideSettings: settings
+                            overrideSettings: settings,
+                            secondScreen: asScreen ? appState.usualSecondScreen : nil
                         )
                     }
                     .disabled(password.isEmpty)

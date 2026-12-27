@@ -4,6 +4,9 @@
 //! bit-exact, so they must be identical), and prints the decode times. `--drop` leaves access
 //! units out to check that the D3D11VA decoder notices the missing reference and recovers at the
 //! next keyframe, like the viewer does after a lost frame.
+//!
+//! `uulan --decode-test FILE.h264 --size WxH`: an H.264 one with the decoder region updates use,
+//! which has to give every access unit's picture at once; prints a checksum of the pictures.
 
 use super::decoder::{Backend, Decoded, Decoder};
 use super::hevc;
@@ -16,9 +19,27 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
-/// Splits an Annex B stream into access units (a new one starts at the first AUD / parameter set /
-/// prefix SEI / first slice segment after a slice of the current one).
+/// Splits an HEVC Annex B stream into access units (a new one starts at the first AUD / parameter
+/// set / prefix SEI / first slice segment after a slice of the current one).
 pub(super) fn access_units(data: &[u8]) -> Vec<&[u8]> {
+    split(data, |nal| {
+        let t = (nal[0] >> 1) & 0x3f;
+        let first_slice = t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0);
+        (t < 32, (32..=35).contains(&t) || t == 39 || first_slice)
+    })
+}
+
+/// The same of an H.264 stream.
+pub(super) fn access_units_h264(data: &[u8]) -> Vec<&[u8]> {
+    split(data, |nal| {
+        let t = nal[0] & 0x1f;
+        let first_slice = (1..=5).contains(&t) && nal.get(1).is_some_and(|b| b & 0x80 != 0);
+        ((1..=5).contains(&t), (6..=9).contains(&t) || first_slice)
+    })
+}
+
+/// `kind`: of a NAL unit, whether it is a slice and whether it may open an access unit.
+fn split(data: &[u8], kind: impl Fn(&[u8]) -> (bool, bool)) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 < data.len() {
@@ -33,10 +54,7 @@ pub(super) fn access_units(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let (mut au_start, mut seen_vcl) = (0, false);
     for &(sc, p) in &starts {
-        let t = (data[p] >> 1) & 0x3f;
-        let vcl = t < 32;
-        let first_slice = vcl && data.get(p + 2).is_some_and(|b| b & 0x80 != 0);
-        let opens = (32..=35).contains(&t) || t == 39 || first_slice;
+        let (vcl, opens) = kind(&data[p..]);
         if seen_vcl && opens {
             out.push(&data[au_start..sc]);
             au_start = sc;
@@ -161,9 +179,42 @@ impl Times {
     }
 }
 
+fn run_h264(path: &str, data: &[u8], (w, h): (u32, u32)) -> Result<()> {
+    let aus = access_units_h264(data);
+    let _com = super::ComGuard::init();
+    let _mf = super::MfGuard::startup()?;
+    unsafe {
+        let mut gpu = Gpu::new()?;
+        let t0 = Instant::now();
+        let mut d = Decoder::prompt(&gpu.device, false, w, h, 60)?;
+        println!("{path}: {} access units, {}, opened in {:.1} ms", aus.len(), d.name, t0.elapsed().as_secs_f64() * 1e3);
+        let mut t = Times::default();
+        let mut sum = 0xcbf2_9ce4_8422_2325u64; // FNV-1a
+        for (i, au) in aus.iter().enumerate() {
+            let t0 = Instant::now();
+            let p = d.picture(au, i as u32).with_context(|| format!("frame {i}"))?;
+            let t1 = Instant::now();
+            gpu.finish();
+            let t2 = Instant::now();
+            if i == 0 {
+                println!("first picture {:.1} ms", (t2 - t0).as_secs_f64() * 1e3);
+            } else {
+                t.submit.push((t1 - t0).as_secs_f64() * 1e3);
+                t.done.push((t2 - t0).as_secs_f64() * 1e3);
+            }
+            for b in gpu.read(&p, w, h)? {
+                sum = (sum ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        println!("{} pictures, {}; checksum {sum:016x}", aus.len(), t.summary());
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let mut path = None;
     let mut drops: Vec<usize> = Vec::new();
+    let mut size = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -171,11 +222,18 @@ pub fn run(args: &[String]) -> Result<()> {
                 let v = it.next().context("--drop needs N,N...")?;
                 drops = v.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>()?;
             }
+            "--size" => {
+                let (w, h) = it.next().and_then(|v| v.split_once('x')).context("--size WxH")?;
+                size = Some((w.parse()?, h.parse()?));
+            }
             p => path = Some(p.to_string()),
         }
     }
-    let path = path.context("usage: --decode-test FILE.h265 [--drop N,N...]")?;
+    let path = path.context("usage: --decode-test FILE.h265 [--drop N,N...] | FILE.h264 --size WxH")?;
     let data = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
+    if let Some(size) = size {
+        return run_h264(&path, &data, size);
+    }
     let aus = access_units(&data);
     let sps = hevc::nal_units(&data)
         .into_iter()

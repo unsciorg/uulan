@@ -80,6 +80,8 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let mut badge = false;
     let mut warned: Option<&'static str> = None;
     let mut offered: Option<String> = None;
+    let mut several = false;
+    let mut ends_screen = false;
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
         let offer = s.update_offer().map(|u| u.label());
@@ -106,12 +108,25 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
             warned = warn;
         }
         host.set_checked(s.host_on);
-        disconnect.set_enabled(s.running.is_some() || s.host_peer.is_some());
+        disconnect.set_enabled(!s.running.is_empty() || s.host_peer.is_some());
+        if (s.running.len() > 1) != several {
+            several = s.running.len() > 1;
+            disconnect.set_text(if several { "断开全部会话" } else { "断开当前会话" });
+        }
+        let screen = !several && (s.running.iter().any(|r| r.second_screen) || s.running.is_empty() && s.second_screen().is_some());
+        if screen != ends_screen {
+            ends_screen = screen;
+            disconnect.set_text(if screen { "结束副屏" } else if several { "断开全部会话" } else { "断开当前会话" });
+        }
         let controlled = s.host_peer.is_some();
-        let tip = match (&s.running, &s.host_peer) {
-            (Some(r), _) => format!("uulan · 正在控制 {}", r.addr),
-            (None, Some(p)) => format!("uulan · 被控中 {p}"),
-            (None, None) if s.host_on => "uulan · 允许被控".to_string(),
+        let tip = match (s.running.as_slice(), &s.host_peer) {
+            ([r], _) => format!("uulan · {}", r.doing()),
+            ([_, ..], _) => format!("uulan · 正在连着 {} 台设备", s.running.len()),
+            ([], Some(p)) => match &p.second_screen {
+                Some(d) => format!("uulan · {}", uulan_core::second_screen::shown_text(d)),
+                None => format!("uulan · 被控中 {}", p.text),
+            },
+            ([], None) if s.host_on => "uulan · 允许被控".to_string(),
             _ => "uulan".to_string(),
         };
         let tip = match warn {

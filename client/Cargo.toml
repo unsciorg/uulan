@@ -1,6 +1,6 @@
 [package]
 name = "uulan"
-version = "0.5.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -20,6 +20,7 @@ serde_json = "1"
 uulan-core = { path = "../crates/core", features = ["pictures"] }
 uulan-host-core = { path = "../crates/host-core" }
 uulan-ui = { path = "../crates/ui" }
+uulan-web = { path = "../crates/web" }
 
 [build-dependencies]
 serde_json = "1"

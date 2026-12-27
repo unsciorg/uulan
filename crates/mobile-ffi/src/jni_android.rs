@@ -26,6 +26,7 @@ use crate::{
     NetSession,
 };
 use uulan_core::files::ClipFiles;
+use uulan_core::proto::ScrollKind;
 use uulan_core::session_ui;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
@@ -361,6 +362,12 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netClose(_env:
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netLeave<'a>(mut env: JNIEnv<'a>, _class: JClass, handle: jlong) -> jni::sys::jstring {
+    let resume = session(handle).map_or(String::new(), |s| crate::net_leave_impl(&s));
+    new_jstring(&mut env, &resume)
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netFree(_env: JNIEnv, _class: JClass, handle: jlong) {
     // The session goes once no call into it is still running (each holds an Arc).
     drop(unregister(handle));
@@ -454,11 +461,13 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netScroll(
     handle: jlong,
     dx: jint,
     dy: jint,
+    precise: jboolean,
 ) {
     let keep = session(handle);
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
-        (*ptr).input.scroll(dx as i16, dy as i16);
+        let kind = if precise != 0 { ScrollKind::Fingers } else { ScrollKind::Wheel };
+        (*ptr).input.scroll(dx as i16, dy as i16, kind);
     }
 }
 
@@ -575,9 +584,58 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode
     }
 }
 
+// ---- second screen (副屏), as uulan_mobile.h has it ----
+
 #[no_mangle]
-pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
-    new_jstring(&mut env, &crate::super_screens_json())
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_secondScreenParams<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    settings_json: JString<'a>,
+    password: JString<'a>,
+    host_os: jint,
+    screen_w: jint,
+    screen_h: jint,
+    scale: jint,
+    device_name: JString<'a>,
+    hevc_available: jboolean,
+) -> jni::sys::jstring {
+    let sj = jstr_to_string(&mut env, &settings_json);
+    let pw = jstr_to_string(&mut env, &password);
+    let name = jstr_to_string(&mut env, &device_name);
+    let screen = (screen_w.max(1) as u32, screen_h.max(1) as u32, scale.max(1) as u32);
+    let out = crate::second_screen_params_impl(&sj, &pw, host_os.max(0) as u8, screen, &name, hevc_available != 0);
+    new_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_secondScreenLabels<'a>(mut env: JNIEnv<'a>, _class: JClass) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::second_screen_labels_impl())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netSetInput(_env: JNIEnv, _class: JClass, handle: jlong, on: jboolean) {
+    if let Some(s) = session(handle) {
+        s.input.set_input_on(on != 0);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netMoveSecondScreen(_env: JNIEnv, _class: JClass, handle: jlong, side: jint) {
+    if let (Some(s), Some(side)) = (session(handle), uulan_core::second_screen::Side::from_code(side.clamp(0, 255) as u8)) {
+        s.input.move_second_screen(side);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_netEndSecondScreen(_env: JNIEnv, _class: JClass, handle: jlong) {
+    if let Some(s) = session(handle) {
+        s.input.end_second_screen();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_superScreens<'a>(mut env: JNIEnv<'a>, _class: JClass, host_os: jint) -> jni::sys::jstring {
+    new_jstring(&mut env, &crate::super_screens_json(host_os as u8))
 }
 
 /// Picks 超级屏 size `index` (again: off); returns the note to show.

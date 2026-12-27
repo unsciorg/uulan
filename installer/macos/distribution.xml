@@ -1,9 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- uulan.pkg: tools/package-mac-pkg.sh fills in the version and the package id. -->
+<!-- uulan.pkg: tools/package-mac-pkg.sh fills in the version, the package id and the processors. -->
 <installer-gui-script minSpecVersion="2">
     <title>uulan</title>
-    <!-- Apple silicon, macOS 14 or later, the startup disk's /Applications only. -->
-    <options customize="never" rootVolumeOnly="true" hostArchitectures="arm64"/>
+    <!-- macOS 14 or later, the startup disk's /Applications only. -->
+    <options customize="never" rootVolumeOnly="true" hostArchitectures="@ARCHS@"/>
+    <installation-check script="rightMac()"/>
+    <script><![CDATA[
+        // The Intel package on Apple silicon (where it would run in Rosetta).
+        function rightMac() {
+            if ('@ARCHS@'.indexOf('x86_64') < 0 || system.sysctl('hw.optional.arm64') != 1) return true;
+            my.result.type = 'Fatal';
+            my.result.title = '这是 Intel Mac 用的安装包';
+            my.result.message = '这台 Mac 是 Apple 芯片，请改下载 uulan-macos-arm64.pkg。';
+            return false;
+        }
+    ]]></script>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>

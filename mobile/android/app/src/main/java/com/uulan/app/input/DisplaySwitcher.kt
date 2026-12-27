@@ -27,7 +27,7 @@ object DisplaySwitcher {
         if (hostOs == UulanNative.OS_WINDOWS) {
             listOf(Keys.WIN, 0x20) // Win+D
         } else {
-            listOf(Keys.WIN, Keys.F[2]) // Cmd+F3
+            listOf(Keys.F[10]) // F11 (⌘F3 is another key on a Mac keyboard than F3: injected it does nothing)
         }
 
     fun allWindowsCombo(hostOs: Int): List<Int> =

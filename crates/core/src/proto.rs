@@ -7,7 +7,7 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
 /// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
-/// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
+/// a region packet (`regions`: 局部更新, only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 pub const VIDEO_F_REGION: u8 = 1 << 2;
@@ -18,12 +18,52 @@ pub const T_HELLO_ACK: u8 = 0x02;
 pub const T_KEY: u8 = 0x03;
 pub const T_MOUSE_BUTTON: u8 = 0x04;
 pub const T_SCROLL: u8 = 0x05;
+/// Scroll flags (trailing u8; older viewers leave it out, older hosts ignore it).
+/// Continuous scrolling (trackpad, touch, a wheel already smoothed on the viewer): the host
+/// passes it on as it is instead of letting a smoothing tool there (Mos) smooth it again.
+pub const SCROLL_F_PRECISE: u8 = 1 << 0;
+/// With PRECISE: the fingers have left the trackpad, this is what it coasts on with.
+pub const SCROLL_F_COASTING: u8 = 1 << 1;
+
+/// What a scroll comes from ([`T_SCROLL`]'s flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollKind {
+    /// A mouse wheel: whole notches.
+    Wheel,
+    /// Fingers on a trackpad or a touch screen, or a wheel already smoothed on the viewer.
+    Fingers,
+    /// The trackpad coasting on after the fingers.
+    Coasting,
+}
+
+impl ScrollKind {
+    pub fn flags(self) -> u8 {
+        match self {
+            ScrollKind::Wheel => 0,
+            ScrollKind::Fingers => SCROLL_F_PRECISE,
+            ScrollKind::Coasting => SCROLL_F_PRECISE | SCROLL_F_COASTING,
+        }
+    }
+
+    pub fn from_flags(f: u8) -> Self {
+        match (f & SCROLL_F_PRECISE != 0, f & SCROLL_F_COASTING != 0) {
+            (false, _) => ScrollKind::Wheel,
+            (true, false) => ScrollKind::Fingers,
+            (true, true) => ScrollKind::Coasting,
+        }
+    }
+
+    /// Continuous scrolling, not wheel notches.
+    pub fn precise(self) -> bool {
+        self != ScrollKind::Wheel
+    }
+}
 pub const T_REQUEST_KEYFRAME: u8 = 0x06;
 pub const T_CURSOR_SHAPE: u8 = 0x07;
 pub const T_CURSOR_SET: u8 = 0x08;
 pub const T_RELEASE_ALL: u8 = 0x09;
 pub const T_CLIPBOARD: u8 = 0x0A;
-/// Host -> client before closing: u8 reason.
+/// Host -> client before closing: u8 reason (BYE_*). Client -> host: only BYE_COMING_BACK.
 pub const T_BYE: u8 = 0x0B;
 /// Host -> client: adaptive stream targets (12 B LE).
 pub const T_STREAM_TARGETS: u8 = 0x0C;
@@ -77,8 +117,27 @@ pub const T_CHROMA: u8 = 0x26;
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
+/// 副屏 (`second_screen`; only in a session whose Hello asked for one, of a host with
+/// CAP_SECOND_SCREEN). Host -> client: u8 side (`Side::code`; 0: the host has no display of its own),
+/// after the HelloAck and after each move. Client -> host: u8 side to move it to, 0 = the person ended
+/// it: the host takes the display away at once instead of keeping it for a reconnect.
+pub const T_SECOND_SCREEN: u8 = 0x28;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
+/// The viewer closes this connection only to make the next one (new settings): its privacy screen
+/// stays as it is until then. Older hosts ignore it.
+pub const BYE_COMING_BACK: u8 = 3;
+
+/// In the Hello's stream trailer beside `regions::CAP_*`, never in the answer: the viewer had the
+/// privacy screen on when its last session here ended and asks for it again: the host goes on with it
+/// as it is, instead of showing the displays in between.
+pub const HELLO_RESUME_PRIVACY: u32 = 1 << 11;
+
+/// The Hello's codec byte. PREFER_HEVC: H.264 would do, but HEVC is welcome where the host's encoder
+/// is as fast with it ("automatic"); hosts from before it take it for H.264, as they were asked then.
+pub const CODEC_H264: u8 = 0;
+pub const CODEC_HEVC: u8 = 1;
+pub const CODEC_PREFER_HEVC: u8 = 2;
 
 // Hello flags / granted flags
 pub const F_CURSOR_IN_VIDEO: u8 = 1 << 0;
@@ -222,6 +281,9 @@ pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
 pub const U_TELEMETRY: u8 = 0x19;
+/// Client -> host: the sequence numbers (u32 each) of sound packets that didn't arrive. Older hosts
+/// ignore it.
+pub const U_AUDIO_NACK: u8 = 0x1A;
 
 // LAN discovery (UDP, control port + 2)
 pub const D_REQUEST: u8 = 0x30;
@@ -242,6 +304,9 @@ pub const CAP_PRIVACY_COVER: u32 = 1 << 0;
 pub const CAP_PRIVACY_DISPLAYS_OFF: u32 = 1 << 1;
 /// DISPLAYS_OFF with the viewer's screen trailer: a virtual display the viewer's size (超级屏).
 pub const CAP_SUPER_SCREEN: u32 = 1 << 2;
+/// T_PRIVACY's screen for 超级屏 the size of the viewer's own (hosts before 2026-12-19 take it as
+/// none given, which is the same on Windows).
+pub const OWN_SCREEN: (u16, u16, u16) = (0, 0, 0);
 /// T_PRIVACY_IMAGE: a picture on the cover.
 pub const CAP_PRIVACY_IMAGE: u32 = 1 << 3;
 /// T_SECURE_DESKTOP: the host says when the lock screen / an elevation prompt is up.
@@ -256,8 +321,22 @@ pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 7;
 pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 /// T_VIEWPORT: the stream follows the viewer's window size.
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
-/// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
+/// Region updates (`regions`) of an HEVC stream, granted per session through the Hello's stream trailer.
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+/// Region updates whatever the stream's codec ([`sends_regions`]). Such a host has
+/// [`CAP_HEVC_REGIONS`] too: viewers from before this bit look for that one.
+pub const CAP_REGIONS_ANY_CODEC: u32 = 1 << 11;
+/// The viewer can be a second screen of this host (Hello's second-screen trailer, T_SECOND_SCREEN).
+pub const CAP_SECOND_SCREEN: u32 = 1 << 12;
+
+/// Hello's session trailer, after the stream one: u8 kind (KIND_SECOND_SCREEN), str8 the viewer's
+/// name, str8 its device id. Absent: remote control.
+pub const KIND_SECOND_SCREEN: u8 = 1;
+
+/// Whether a host with these capabilities sends region updates of an HEVC (or H.264) stream.
+pub fn sends_regions(caps: u32, hevc: bool) -> bool {
+    caps & (CAP_REGIONS_ANY_CODEC | if hevc { CAP_HEVC_REGIONS } else { 0 }) != 0
+}
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

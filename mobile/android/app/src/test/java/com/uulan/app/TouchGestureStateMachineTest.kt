@@ -66,6 +66,35 @@ class TouchGestureStateMachineTest {
     }
 
     @Test
+    fun onlyWatchingPansAndZoomsButNeverClicks() {
+        for (mode in TouchMode.entries) {
+            val (sm, events) = createMachine(mode)
+            sm.viewOnly = true
+            // Tap, long press, drag, two-finger tap.
+            sm.onDown(200f, 200f, 0L)
+            sm.onUp(200f, 200f, 50L, false)
+            sm.onDown(200f, 200f, 100L)
+            sm.onLongPress()
+            sm.onSingleMove(300f, 300f, 700L)
+            sm.onUp(300f, 300f, 720L, false)
+            sm.onDown(200f, 200f, 2000L)
+            sm.onPointerDown(2, 200f, 200f, 400f, 200f, 2010L)
+            sm.onPointerUp(1, 200f, 200f, 2050L)
+            sm.onUp(200f, 200f, 2060L, false)
+            assertEquals(mode.name, emptyList<Event>(), events)
+
+            sm.onDown(400f, 500f, 3000L)
+            sm.onPointerDown(2, 400f, 500f, 600f, 500f, 3010L)
+            for (d in 1..8) sm.onTwoFingerMove(400f - 20 * d, 500f, 600f + 20 * d, 500f, 3010L + 16 * d)
+            sm.onPointerUp(1, 240f, 500f, 3200L)
+            sm.onSingleMove(200f, 480f, 3216L)
+            sm.onUp(200f, 480f, 3230L, false)
+            assertTrue(mode.name, events.isNotEmpty())
+            assertTrue(mode.name, events.all { it is Event.Layout })
+        }
+    }
+
+    @Test
     fun trackpadTapDoubleTapDragAndMultiFingerClicks() {
         val (sm, events) = createMachine(TouchMode.Trackpad)
 

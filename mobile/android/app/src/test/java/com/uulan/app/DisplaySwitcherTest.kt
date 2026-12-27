@@ -33,7 +33,7 @@ class DisplaySwitcherTest {
     fun combosMatchWindowsAndMacHostsAndDurationFormats() {
         assertEquals(listOf(Keys.WIN, 0x20), DisplaySwitcher.showDesktopCombo(UulanNative.OS_WINDOWS))
         assertEquals(listOf(Keys.WIN, Keys.TAB), DisplaySwitcher.allWindowsCombo(UulanNative.OS_WINDOWS))
-        assertEquals(listOf(Keys.WIN, Keys.F[2]), DisplaySwitcher.showDesktopCombo(UulanNative.OS_MAC))
+        assertEquals(listOf(0x57), DisplaySwitcher.showDesktopCombo(UulanNative.OS_MAC))
         assertEquals(listOf(Keys.CTRL, Keys.UP), DisplaySwitcher.allWindowsCombo(UulanNative.OS_MAC))
         assertEquals("00:00:12", DisplaySwitcher.formatDuration(12L))
         assertEquals("01:02:03", DisplaySwitcher.formatDuration(3723L))

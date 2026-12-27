@@ -20,7 +20,10 @@ final class PrivacyScreen {
     /// ⌃⌥P was typed here (main thread).
     var onHotkey: (() -> Void)?
 
-    private var windows: [NSWindow] = []
+    private var windows: [CoverWindow] = []
+    /// Covered whether or not a display is there now: where they were when the cover went up (one that
+    /// comes back is covered from its first picture), or are about to be (`expect`).
+    private var places: [CGRect] = []
     private var screenObserver: NSObjectProtocol?
     private var image: CGImage?
     private var hidePointer = false
@@ -29,13 +32,19 @@ final class PrivacyScreen {
     private var keyTapSource: CFRunLoopSource?
     private var eatenP = false
     private var darkTimer: Timer?
+    private var watchesDisplays = false
+    /// The displays changed a moment ago: until then macOS may load their own gamma tables again.
+    private var unsettledUntil = Date.distantPast
 
     var isShown: Bool { !windows.isEmpty }
     /// The displays are blacked out (熄屏).
     private(set) var isDark = false
 
-    /// Window numbers to leave out of the capture.
-    var windowIDs: [CGWindowID] { windows.map { CGWindowID($0.windowNumber) } }
+    /// Window numbers to leave out of the capture (which doesn't list one that is on no screen).
+    var windowIDs: [CGWindowID] {
+        let screens = Self.screens()
+        return windows.filter { w in screens.contains(where: w.place.intersects) }.map { CGWindowID($0.windowNumber) }
+    }
 
     /// Puts the windows up, fully transparent until `reveal()` (so no black frame is captured
     /// before the capture filter leaves them out). Returns their window IDs. `hidePointer`: hide
@@ -45,6 +54,7 @@ final class PrivacyScreen {
         self.hidePointer = hidePointer
         if windows.isEmpty {
             image = decodeImage(imageData)
+            places = Self.screens()
             build()
         }
         observeScreens()
@@ -65,20 +75,45 @@ final class PrivacyScreen {
     func reveal() {
         guard isShown else { return }
         for w in windows { w.alphaValue = 1 }
-        if hidePointer && !pointerHidden {
+        updatePointer()
+    }
+
+    /// Up already, and another session goes on with it (`hidePointer`: as for `prepare`).
+    func goOn(hidePointer: Bool) {
+        self.hidePointer = hidePointer
+        updatePointer()
+    }
+
+    /// The displays are about to change: where they will be (as CGDisplayBounds tells it) is covered
+    /// already, too. Windows that follow the change are half a second to two seconds late. `captured`:
+    /// the picture goes on meanwhile, and new windows are seen only once they are left out of it. Any
+    /// thread; returns when they are up.
+    static func expect(_ frames: [CGRect], captured: Bool = false) {
+        onMainWait(1, ()) {
+            guard shared.isShown else { return }
+            shared.places = frames
+            shared.build()
+            if !captured { shared.reveal() }
+            shared.onLayoutChange?(shared.windowIDs)
+        }
+    }
+
+    private func updatePointer() {
+        guard hidePointer != pointerHidden else { return }
+        if hidePointer {
             pointerHidden = PointerHider.hide()
             if !pointerHidden { log("privacy screen: couldn't hide the mouse pointer here") }
+        } else {
+            PointerHider.show()
+            pointerHidden = false
         }
     }
 
     func hide() {
         setDark(false)
         hidePointer = false
+        updatePointer()
         eatenP = false
-        if pointerHidden {
-            PointerHider.show()
-            pointerHidden = false
-        }
         removeHotkey()
         if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
         screenObserver = nil
@@ -100,23 +135,45 @@ final class PrivacyScreen {
             }
             return true
         }
-        let n = darken()
-        isDark = n > 0
+        let was = isDark, n = darken()
+        // (A Mac without a display shows nothing anyway. One plugged in later goes dark, too.)
+        isDark = n > 0 || VirtualScreen.realOnlineDisplays().isEmpty
         guard isDark else { return false }
-        log("displays dark (gamma zero) on \(n) display(s)")
-        // Night Shift, True Tone or a display coming back reset the tables: keep them at zero.
-        darkTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, self.isDark else { return }
-            _ = self.darken()
+        staysDark()
+        guard !was else { return true }
+        if !watchesDisplays {
+            watchesDisplays = CGDisplayRegisterReconfigurationCallback(displaysChanged, nil) == .success
         }
+        log("displays dark (gamma zero) on \(n) display(s)")
         return true
     }
 
-    /// Zero gamma tables on the real displays (not the virtual one the session may stream).
+    /// Night Shift, True Tone or a display coming back reset the tables: keeps them at zero. After a
+    /// change of the displays macOS does so several times within seconds, and what they show would be
+    /// seen until the next look: looks at every frame then.
+    private func staysDark() {
+        darkTimer?.invalidate()
+        let settled = unsettledUntil < Date()
+        darkTimer = Timer.scheduledTimer(withTimeInterval: settled ? 1 : 0.016, repeats: false) { [weak self] _ in
+            guard let self, self.isDark else { return }
+            _ = self.darken()
+            self.staysDark()
+        }
+    }
+
+    fileprivate func displaysChange() {
+        guard isDark else { return }
+        unsettledUntil = Date().addingTimeInterval(5)
+        _ = darken()
+        staysDark()
+    }
+
+    /// Zero gamma tables on the real displays (not the virtual one the session may stream),
+    /// those mirroring it for 超级屏 too.
     private func darken() -> Int {
         let zero: [CGGammaValue] = [0, 0]
         var n = 0
-        for id in VirtualScreen.realDisplays() where CGSetDisplayTransferByTable(id, 2, zero, zero, zero) == .success {
+        for id in VirtualScreen.realOnlineDisplays() where CGSetDisplayTransferByTable(id, 2, zero, zero, zero) == .success {
             n += 1
         }
         return n
@@ -158,23 +215,47 @@ final class PrivacyScreen {
         return content
     }
 
+    /// A window over every screen, and in all of `places`. Those that aren't needed where they are move:
+    /// they are left out of the capture, so a new layout is covered at once. More of them are transparent
+    /// until `reveal()`.
     private func build() {
-        for screen in NSScreen.screens {
-            let w = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            w.isReleasedWhenClosed = false
-            w.backgroundColor = .black
-            w.isOpaque = true
-            w.hasShadow = false
-            w.ignoresMouseEvents = true
-            w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
-            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            w.sharingType = .none
-            w.alphaValue = 0
-            w.contentView = makeContent(size: screen.frame.size)
-            w.setFrame(screen.frame, display: false)
-            w.orderFrontRegardless()
-            windows.append(w)
+        var all: [CGRect] = []
+        for r in Self.screens() + places where !all.contains(where: { $0.contains(r) }) {
+            all.removeAll(where: r.contains)
+            all.append(r)
         }
+        var idle = windows.filter { !all.contains($0.place) }
+        for place in all {
+            let near = idle.firstIndex { $0.place.intersects(place) } ?? idle.indices.first
+            let w = windows.first { $0.place == place } ?? near.map { idle.remove(at: $0) } ?? makeWindow()
+            if !windows.contains(w) { windows.append(w) }
+            if w.contentView?.frame.size != place.size || w.contentView?.subviews.isEmpty != false {
+                w.contentView = makeContent(size: place.size)
+            }
+            w.place = place
+            w.orderFrontRegardless()
+        }
+        for w in idle { w.orderOut(nil) }
+        windows.removeAll(where: idle.contains)
+    }
+
+    /// Where the screens are, as CGDisplayBounds tells it.
+    private static func screens() -> [CGRect] { NSScreen.screens.map { CoverWindow.flipped($0.frame) } }
+
+    private func makeWindow() -> CoverWindow {
+        let w = CoverWindow(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        // (macOS 27 lets a new window grow to its size, for 0.3 s.)
+        w.animationBehavior = .none
+        w.backgroundColor = .black
+        w.isOpaque = true
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        w.sharingType = .none
+        w.alphaValue = 0
+        return w
     }
 
     static let hint = "在这台 Mac 上按 ⌃⌥P（Control+Option+P）可以关掉隐私屏"
@@ -194,23 +275,21 @@ final class PrivacyScreen {
         content.addSubview(v)
     }
 
-    /// A screen added or rearranged while it is up: new windows for the new layout, transparent
-    /// until the session has left them out of the capture and calls `reveal()`.
+    /// A screen added or rearranged while it is up: the windows follow; the session leaves new ones
+    /// out of the capture, then calls `reveal()`.
     private func observeScreens() {
         guard screenObserver == nil else { return }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self, self.isShown else { return }
-            for w in self.windows { w.orderOut(nil) }
-            self.windows.removeAll()
             self.build()
-            if self.isDark { _ = self.darken() }
+            self.displaysChange()
             self.onLayoutChange?(self.windowIDs)
         }
     }
 
-    /// New window IDs after the screens changed (they are transparent until `reveal()`).
+    /// The window IDs after the screens changed (new ones are transparent until `reveal()`).
     var onLayoutChange: (([CGWindowID]) -> Void)?
 
     // MARK: - ⌃⌥P
@@ -263,6 +342,29 @@ final class PrivacyScreen {
         }
         eatenP = true
         return true
+    }
+}
+
+/// One of the cover's windows. It stays where it is put: when the displays change, AppKit moves windows
+/// along with the screen it takes them to be on, and one that is on none next to another.
+private final class CoverWindow: NSWindow {
+    /// From the top left, as CGDisplayBounds tells it: there it stays whatever becomes the main display.
+    var place = CGRect.zero { didSet { setFrame(Self.flipped(place), display: alphaValue > 0) } }
+
+    override func constrainFrameRect(_: NSRect, to _: NSScreen?) -> NSRect { Self.flipped(place) }
+
+    /// From the top left to AppKit's from the bottom left, or back.
+    static func flipped(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - r.maxY, width: r.width, height: r.height)
+    }
+}
+
+/// Called on whichever thread changed the displays, or the main one: several times for one change.
+private func displaysChanged(_: CGDirectDisplayID, _: CGDisplayChangeSummaryFlags, _: UnsafeMutableRawPointer?) {
+    if Thread.isMainThread {
+        PrivacyScreen.shared.displaysChange()
+    } else {
+        DispatchQueue.main.async { PrivacyScreen.shared.displaysChange() }
     }
 }
 

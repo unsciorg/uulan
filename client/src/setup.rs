@@ -136,10 +136,9 @@ pub fn stop_all() -> bool {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    // Disable our virtual monitor if a running or crashed host left it on, so the installer can
-    // overwrite MttVDD.dll without it being locked by the driver host.
-    super::host::vdisplay::disable_for_setup();
-    // Also recover display-off topology and hidden cursor left by a killed host.
+    // What a killed host left: the virtual monitor (its driver locks MttVDD.dll, which the installer
+    // overwrites), the real ones dark, the pointer hidden.
+    super::host::vdisplay::cleanup();
     super::host::display_off::recover();
     super::host::privacy::show_pointer();
     app

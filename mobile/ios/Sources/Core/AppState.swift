@@ -6,29 +6,39 @@ import UulanAppleCore
 // MARK: - Mobile Control Preferences
 
 enum TouchInputMode: String, CaseIterable, Codable, Identifiable {
-    case trackpad
     case directTouch
+    case trackpad
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .trackpad: return "触控板模式"
-        case .directTouch: return "直触模式"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .trackpad: return "触控板"
-        case .directTouch: return "直触"
+        case .directTouch: return "屏幕触控"
+        case .trackpad: return "鼠标指针"
         }
     }
 
     var description: String {
         switch self {
-        case .trackpad: return "单指移动光标、轻点左键、长按后拖动、双指轻点右键、双指滚轮、三指中键"
-        case .directTouch: return "手指点击位置直接作为鼠标左键位置，适合快速点击按钮与表单"
+        case .directTouch: return "点哪里就是哪里：轻点左键，长按右键，按住拖动，双指滑动滚动"
+        case .trackpad: return "屏幕当触控板：单指移动指针，轻点左键，双指轻点右键，长按后拖动，双指滑动滚动"
+        }
+    }
+}
+
+/// 自动隐藏工具栏: when the session's quick rail folds into a small tab on the edge.
+enum ToolbarHiding: String, CaseIterable, Codable, Identifiable {
+    case never
+    case inGameMode
+    case always
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: return "始终显示"
+        case .inGameMode: return "游戏模式时隐藏"
+        case .always: return "一直收起"
         }
     }
 }
@@ -64,13 +74,39 @@ struct MobileControlPrefs: Equatable, Codable {
     var hapticFeedback: Bool = true
     var keepScreenAwake: Bool = true
     var showTouchCursor: Bool = true
+    /// 显示鼠标按键: the left / right / middle buttons and the wheel over the picture (鼠标指针 only).
+    var showMouseButtons: Bool = true
+    var toolbarHiding: ToolbarHiding = .never
 
     private static let storageKey = "uulan.mobile.controlPrefs"
+    /// Versions before the four-button rail kept "folded" here.
+    private static let oldCollapsedKey = "quickRailCollapsed"
+
+    init() {}
+
+    /// A preference an older version didn't save keeps its default (and the others their values).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MobileControlPrefs()
+        defaultInputMode = (try? c.decode(TouchInputMode.self, forKey: .defaultInputMode)) ?? d.defaultInputMode
+        pointerSensitivity = (try? c.decode(Double.self, forKey: .pointerSensitivity)) ?? d.pointerSensitivity
+        naturalScroll = (try? c.decode(Bool.self, forKey: .naturalScroll)) ?? d.naturalScroll
+        hapticFeedback = (try? c.decode(Bool.self, forKey: .hapticFeedback)) ?? d.hapticFeedback
+        keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? d.keepScreenAwake
+        showTouchCursor = (try? c.decode(Bool.self, forKey: .showTouchCursor)) ?? d.showTouchCursor
+        showMouseButtons = (try? c.decode(Bool.self, forKey: .showMouseButtons)) ?? d.showMouseButtons
+        toolbarHiding = (try? c.decode(ToolbarHiding.self, forKey: .toolbarHiding)) ?? d.toolbarHiding
+    }
 
     static func load() -> MobileControlPrefs {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let prefs = try? JSONDecoder().decode(MobileControlPrefs.self, from: data)
-        else { return MobileControlPrefs() }
+        let defaults = UserDefaults.standard
+        var prefs = defaults.data(forKey: storageKey)
+            .flatMap { try? JSONDecoder().decode(MobileControlPrefs.self, from: $0) } ?? MobileControlPrefs()
+        if defaults.object(forKey: oldCollapsedKey) != nil {
+            if defaults.bool(forKey: oldCollapsedKey) { prefs.toolbarHiding = .always }
+            defaults.removeObject(forKey: oldCollapsedKey)
+            prefs.save()
+        }
         return prefs
     }
 
@@ -93,49 +129,80 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .officeSmooth: return "流畅省流"
+        case .officeSmooth: return "省流"
         case .balanced120: return "高帧日常"
-        case .gaming144: return "原生高帧率"
-        case .crispText444: return hevc444Supported() ? "4:4:4 清晰文字" : "2K 原画 90fps"
+        case .gaming144: return "最高帧率"
+        case .crispText444: return hevc444Supported() ? "4:4:4 清晰文字" : "原画 90fps"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .officeSmooth: return "1080p · 60 fps · 高清 · H.264"
-        case .balanced120: return "2K · 120 fps · 超清 · 自动编码"
-        case .gaming144: return "原生 · 144 fps · 原画 · 自动编码"
-        case .crispText444: return hevc444Supported() ? "2K · 90 fps · 原画 · HEVC 4:4:4" : "2K · 90 fps · 原画 · 自动编码"
+        case .officeSmooth: return "60 fps · 流畅 · 自动编码"
+        case .balanced120: return "120 fps · 超清 · 自动编码"
+        case .gaming144: return "144 fps · 原画 · 自动编码"
+        case .crispText444: return hevc444Supported() ? "90 fps · 原画 · HEVC 4:4:4" : "90 fps · 原画 · 自动编码"
         }
     }
 
     func apply(to settings: inout UulanConnectionSettings) {
         switch self {
         case .officeSmooth:
-            settings.resolution = .r1080
             settings.fps = 60
-            settings.quality = .high
-            settings.codec = .h264
+            settings.quality = .smooth
+            settings.codec = .auto
             settings.chroma444 = false
         case .balanced120:
-            settings.resolution = .r1440
             settings.fps = 120
             settings.quality = .ultra
             settings.codec = .auto
             settings.chroma444 = false
         case .gaming144:
-            settings.resolution = .native
             settings.fps = 144
             settings.quality = .original
             settings.codec = .auto
             settings.chroma444 = false
         case .crispText444:
-            settings.resolution = .r1440
             settings.fps = 90
             settings.quality = .original
             settings.codec = .auto
             settings.chroma444 = hevc444Supported()
         }
+    }
+}
+
+// MARK: - Second Screen (副屏)
+
+/// How this device is a computer's second screen: chosen before connecting, changed while it is one.
+struct SecondScreenUse: Equatable {
+    /// Held upright; the monitor on the computer has this shape.
+    var portrait: Bool
+    /// SecondScreenLabels.textSizes' id.
+    var text: String
+    /// Touches, the mouse and the keyboard here work the computer.
+    var input: Bool
+}
+
+/// What was used last: kept on this device only.
+struct SecondScreenMemory: Equatable {
+    /// Computers ("addr:port") this device was last a second screen of: offered first there.
+    var screenOf: Set<String>
+    var portrait: Bool?
+
+    private static let ofKey = "uulan.mobile.screenOf"
+    private static let portraitKey = "uulan.mobile.screenPortrait"
+
+    static func load() -> SecondScreenMemory {
+        let d = UserDefaults.standard
+        return SecondScreenMemory(
+            screenOf: Set(d.stringArray(forKey: ofKey) ?? []),
+            portrait: d.object(forKey: portraitKey) as? Bool
+        )
+    }
+
+    func save() {
+        UserDefaults.standard.set(screenOf.sorted(), forKey: Self.ofKey)
+        if let portrait { UserDefaults.standard.set(portrait, forKey: Self.portraitKey) }
     }
 }
 
@@ -146,6 +213,9 @@ final class AppState: ObservableObject {
     @Published var config: UulanMobileConfig
     @Published var mobilePrefs: MobileControlPrefs {
         didSet { mobilePrefs.save() }
+    }
+    @Published private(set) var secondScreens = SecondScreenMemory.load() {
+        didSet { secondScreens.save() }
     }
     @Published var discoveredHosts: [DiscoveredHost] = []
     @Published var isDiscovering = false
@@ -275,6 +345,27 @@ final class AppState: ObservableObject {
         config.hosts.first { $0.addr == addr && $0.port == port }
     }
 
+    /// How this device was a second screen last time.
+    var usualSecondScreen: SecondScreenUse {
+        SecondScreenUse(
+            portrait: OwnScreen.turnsWithDevice ? OwnScreen.isPortrait : secondScreens.portrait ?? false,
+            text: config.settings.secondScreenText,
+            input: config.settings.secondScreenInput
+        )
+    }
+
+    /// Whether it was last a second screen of that computer (and not its remote control).
+    func wasScreen(of addr: String, port: UInt16) -> Bool {
+        secondScreens.screenOf.contains("\(addr):\(port)")
+    }
+
+    private func keep(_ use: SecondScreenUse) {
+        secondScreens.portrait = use.portrait
+        config.settings.secondScreenText = use.text
+        config.settings.secondScreenInput = use.input
+        saveConfig()
+    }
+
     func forgetHost(_ host: SavedHostEntry) {
         config.hosts.removeAll { $0.addr == host.addr && $0.port == host.port }
         saveConfig()
@@ -286,7 +377,8 @@ final class AppState: ObservableObject {
         displayId: UInt32 = 0,
         nativeSize: (width: Int, height: Int)? = nil,
         rememberPassword: Bool = true,
-        overrideSettings: UulanConnectionSettings? = nil
+        overrideSettings: UulanConnectionSettings? = nil,
+        secondScreen: SecondScreenUse? = nil
     ) {
         guard let parsed = Self.parseAddress(rawAddress) else {
             connectError = "请输入有效的 IP 地址或 IP:端口"
@@ -317,16 +409,30 @@ final class AppState: ObservableObject {
                 ?? host.displays.first
             return disp.map { ($0.width, $0.height) }
         }()
-        let params = settings.toViewerParams(
+        let controlParams = settings.toViewerParams(
             host: parsed.host,
             port: parsed.port,
             password: password,
             displayId: displayId,
-            nativeSize: resolvedNative
+            nativeSize: resolvedNative,
+            viewport: ScreenOrientation.sessionPixels
         )
+        let knownOS = discoveredHosts.first { $0.addr == parsed.host && $0.port == parsed.port }?.os
+            ?? savedHost(addr: parsed.host, port: parsed.port)?.os
+        let screen = secondScreen.map { OwnScreen.size(portrait: $0.portrait) }
+        let deviceName = UIDevice.current.name
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
+                var params = controlParams
+                if let secondScreen, let screen {
+                    let os = knownOS ?? MobileBridge.hostOS(addr: parsed.host, port: parsed.port) ?? P.osMac
+                    guard let p = MobileBridge.secondScreenParams(
+                        settings: settings, text: secondScreen.text, host: parsed.host, port: parsed.port,
+                        password: password, hostOS: os, screen: screen, deviceName: deviceName
+                    ) else { throw ViewerError("参数无效") }
+                    params = p
+                }
                 let session = try ViewerSession.connect(params)
                 DispatchQueue.main.async {
                     guard let self, self.connectionEpoch == epoch else {
@@ -339,16 +445,25 @@ final class AppState: ObservableObject {
                         port: parsed.port,
                         name: session.info.hostName.isEmpty ? parsed.host : session.info.hostName,
                         password: rememberPassword ? password : "",
-                        displayId: session.info.displayId,
+                        // A second screen's display is gone afterwards: the one watched before stays.
+                        displayId: secondScreen == nil ? session.info.displayId : displayId,
                         lastUsed: UInt64(Date().timeIntervalSince1970),
                         os: session.info.hostOS
                     )
                     self.rememberHost(entry)
+                    if let secondScreen {
+                        self.secondScreens.screenOf.insert(entry.id)
+                        self.keep(secondScreen)
+                    } else {
+                        self.secondScreens.screenOf.remove(entry.id)
+                    }
                     let vm = SessionViewModel(
                         session: session,
                         initialSettings: settings,
                         mobilePrefs: self.mobilePrefs,
                         showStats: self.config.settings.showStats,
+                        secondScreen: secondScreen,
+                        onSecondScreenChanged: { [weak self] in self?.keep($0) },
                         onSettingsChanged: { [weak self] updated, showStats in
                             guard let self else { return }
                             self.config.settings.apply(updated)
@@ -366,6 +481,7 @@ final class AppState: ObservableObject {
                             }
                         }
                     )
+                    ScreenOrientation.startSession(upright: session.info.height > session.info.width)
                     self.activeSession = vm
                 }
             } catch {

@@ -8,19 +8,26 @@
 //!
 //! - [`hello`]: the handshake, the feature flags a host grants and its capability bits.
 //! - [`udp`]: video/audio out (paced, NACK repair, small packets), input/ping/telemetry in.
+//! - `inject`: the viewer's input, injected on a thread of its own.
 //! - [`adapt`]: pacing, frame rate / bitrate and resolution steps from the viewer's reports.
-//! - [`regions`]: HEVC region updates: what each capture becomes and which encoder gets it.
+//! - [`regions`]: region updates: what each capture becomes and which encoder gets it.
+//! - [`screens`]: which display the picture comes from while displays come and go.
 //! - [`stream`]: stream size from the display, the request, the viewer's window.
 //! - [`session`]: one viewer: dispatch, the 500 ms control loop, privacy screen, clipboard, files.
+//! - `second_screen`: 副屏: where the viewer's display goes on this computer's desktop.
 //! - [`server`]: listening, discovery, one session at a time.
+//! - [`wheel`]: whole wheel notches out of trackpad steps, for programs that count them.
 //! - [`telemetry_log`]: the JSONL log of every interval and change (for tuning and the self-test).
 
 pub mod adapt;
 pub mod hello;
+mod inject;
 pub mod platform;
 mod privacy;
 pub mod reason;
 pub mod regions;
+pub mod screens;
+mod second_screen;
 pub mod server;
 pub mod session;
 pub mod stats;
@@ -29,9 +36,11 @@ pub mod tcp_video;
 pub mod telemetry;
 pub mod telemetry_log;
 pub mod udp;
+pub mod wheel;
 
 pub use platform::*;
-pub use server::{Options, Server, Status};
+pub use server::{Options, Server, Status, Tunnel};
+pub use udp::raise_priority;
 
 use std::sync::OnceLock;
 

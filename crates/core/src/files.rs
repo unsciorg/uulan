@@ -24,7 +24,7 @@
 //! Browsing: the viewer lists the host's folders (`list_dir`; the host answers with what its
 //! `Browse` allows) and has what the person picks sent into its Downloads (`download`).
 
-use crate::net::{read_msg, write_msg};
+use crate::net::{now_us, read_msg, write_msg};
 use crate::proto::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[path = "files_carried.rs"]
+pub mod carried;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const PART: &str = ".uulanpart";
@@ -369,24 +372,24 @@ pub fn clean_stage(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Rate over the last RATE_WINDOW (or since the start, if shorter).
+/// Rate over the last RATE_WINDOW (or since the start, if shorter). Times are `net::now_us`.
 struct Meter {
-    samples: VecDeque<(Instant, u64)>,
+    samples: VecDeque<(u64, u64)>,
 }
 
 impl Meter {
-    fn new(at: Instant) -> Self {
+    fn new(at: u64) -> Self {
         Meter { samples: VecDeque::from([(at, 0)]) }
     }
 
-    fn rate(&mut self, at: Instant, done: u64) -> f64 {
+    fn rate(&mut self, at: u64, done: u64) -> f64 {
         self.samples.push_back((at, done));
         // Keep the newest sample that is at least RATE_WINDOW old as the base.
-        while self.samples.len() > 2 && at.duration_since(self.samples[1].0) >= RATE_WINDOW {
+        while self.samples.len() > 2 && at.saturating_sub(self.samples[1].0) >= RATE_WINDOW.as_micros() as u64 {
             self.samples.pop_front();
         }
         let (t0, d0) = self.samples[0];
-        let dt = at.duration_since(t0).as_secs_f64();
+        let dt = at.saturating_sub(t0) as f64 / 1e6;
         if dt > 0.0 {
             done.saturating_sub(d0) as f64 / dt
         } else {
@@ -689,6 +692,7 @@ impl FileLink {
             }
         });
         // Both ends send (files go both ways), so both cap what is on its way.
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = socket2::SockRef::from(&s).set_send_buffer_size(FILE_SNDBUF);
         let (rd, sock) = (s.try_clone()?, s.try_clone()?);
         let inner = Arc::new(Inner {
@@ -1082,7 +1086,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
         return false;
     }
     ev(FileEvent::Progress { dir, id, label: label.clone(), done: 0, total, bytes_per_s: 0.0, queued: link.queued(), purpose });
-    let mut meter = Meter::new(Instant::now());
+    let mut meter = Meter::new(now_us());
     let mut last = Instant::now();
     let mut done = 0u64;
     let mut skipped = 0u32;
@@ -1134,7 +1138,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
                 left -= n as u64;
                 if last.elapsed() >= PROGRESS_EVERY {
                     last = Instant::now();
-                    let bytes_per_s = meter.rate(last, done);
+                    let bytes_per_s = meter.rate(now_us(), done);
                     let (label, queued) = (label.clone(), link.queued());
                     ev(FileEvent::Progress { dir, id, label, done, total, bytes_per_s, queued, purpose });
                 }
@@ -1469,7 +1473,7 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     items: Vec::new(),
                     cur: None,
                     stopped: false,
-                    meter: Meter::new(now),
+                    meter: Meter::new(now_us()),
                     last: now,
                     dest,
                 };
@@ -1519,7 +1523,7 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     }
                     Ok(()) if b.last.elapsed() >= PROGRESS_EVERY => {
                         b.last = Instant::now();
-                        let bytes_per_s = b.meter.rate(b.last, b.done);
+                        let bytes_per_s = b.meter.rate(now_us(), b.done);
                         let (id, label, done, total, purpose) = (b.id, b.label.clone(), b.done, b.total, b.purpose);
                         ev(FileEvent::Progress { dir: Dir::Recv, id, label, done, total, bytes_per_s, queued: 0, purpose });
                     }
@@ -1619,21 +1623,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
             }
             // ---- answers to our requests (viewer side) ----
             FILE_DIR_LIST => {
-                let (Some(req), Some(flags), Some(dir), Some(parent), Some(n)) = (r.u32(), r.u8(), r.str16(), r.str16(), r.u32()) else {
-                    continue;
-                };
-                let mut part = Vec::with_capacity(n.min(100_000) as usize);
-                for _ in 0..n {
-                    let (Some(kind), Some(size), Some(modified_ms), Some(name), Some(path)) = (r.u8(), r.u64(), r.u64(), r.str16(), r.str16()) else {
-                        break;
-                    };
-                    part.push(DirEntry { name, path, kind: EntryKind::from_code(kind), size, modified_ms });
-                }
+                let Some((req, last, part)) = dir_part(&body) else { continue };
                 let mut wants = link.wants.lock().unwrap();
                 if let Some(Want::Dir { got, .. }) = wants.get_mut(&req) {
-                    let parent = (flags & 2 != 0).then_some(parent);
-                    got.get_or_insert_with(|| DirList { dir, parent, entries: Vec::new() }).entries.extend(part);
-                    if flags & 1 != 0 {
+                    add_part(got, part);
+                    if last {
                         if let Some(Want::Dir { tx, got: Some(list) }) = wants.remove(&req) {
                             let _ = tx.send(Ok(list));
                         }
@@ -1681,6 +1675,27 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
         let _ = fs::remove_dir_all(d);
     }
     ev(FileEvent::Closed(why));
+}
+
+/// FILE_DIR_LIST: the request it answers, whether it is the last part, and the part.
+fn dir_part(body: &[u8]) -> Option<(u32, bool, DirList)> {
+    let mut r = Reader::new(body);
+    let (req, flags, dir, parent, n) = (r.u32()?, r.u8()?, r.str16()?, r.str16()?, r.u32()?);
+    let mut entries = Vec::with_capacity(n.min(100_000) as usize);
+    for _ in 0..n {
+        let (Some(kind), Some(size), Some(modified_ms), Some(name), Some(path)) = (r.u8(), r.u64(), r.u64(), r.str16(), r.str16()) else {
+            break;
+        };
+        entries.push(DirEntry { name, path, kind: EntryKind::from_code(kind), size, modified_ms });
+    }
+    Some((req, flags & 1 != 0, DirList { dir, parent: (flags & 2 != 0).then_some(parent), entries }))
+}
+
+fn add_part(got: &mut Option<DirList>, part: DirList) {
+    match got {
+        Some(l) => l.entries.extend(part.entries),
+        None => *got = Some(part),
+    }
 }
 
 fn req_failed(link: &Arc<Inner>, req: u32, why: &str) {
@@ -2230,10 +2245,7 @@ impl Shelf {
         let files = entries.iter().filter(|e| !e.dir).count() as u32;
         let total = entries.iter().map(|e| e.size).sum();
         let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths, listing: complete.then(|| Arc::new(entries)), ours: false });
-        while clips.len() > SHELF_KEEP {
-            clips.pop_front();
-        }
+        keep(&mut clips, Clip { id, paths, listing: complete.then(|| Arc::new(entries)), ours: false });
         ClipFiles { id, tops, files: complete.then_some(files), total: complete.then_some(total), image: false }
     }
 
@@ -2245,18 +2257,19 @@ impl Shelf {
             return None;
         }
         let id = self.next.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        let dir = std::env::temp_dir().join(format!("uulan-clip-{}", std::process::id())).join(id.to_string());
-        fs::create_dir_all(&dir).ok()?;
+        let dir = std::env::temp_dir().join(format!("{CLIP_IMAGE_DIR}{}", std::process::id())).join(id.to_string());
         let path = dir.join(CLIP_IMAGE_NAME);
-        fs::write(&path, png).ok()?;
-        let entries = collect(std::slice::from_ref(&path), &|| false);
-        let mut clips = self.clips.lock().unwrap();
-        clips.push_back(Clip { id, paths: vec![path], listing: Some(Arc::new(entries)), ours: true });
-        while clips.len() > SHELF_KEEP {
-            if let Some(old) = clips.pop_front() {
-                drop_image(&old);
-            }
+        let written = {
+            let _dirs = CLIP_IMAGE_DIRS.lock().unwrap();
+            fs::create_dir_all(&dir).and_then(|()| fs::write(&path, png))
+        };
+        let mut clip = Clip { id, paths: vec![path], listing: None, ours: true };
+        if written.is_err() {
+            drop_image(&clip);
+            return None;
         }
+        clip.listing = Some(Arc::new(collect(&clip.paths, &|| false)));
+        keep(&mut self.clips.lock().unwrap(), clip);
         Some(ClipFiles { id, tops: vec![(CLIP_IMAGE_NAME.into(), false)], files: Some(1), total: Some(png.len() as u64), image: true })
     }
 
@@ -2289,17 +2302,79 @@ impl Shelf {
     }
 }
 
-/// Pictures copied here are kept as files of ours (offer_image): gone with their clip.
-fn drop_image(c: &Clip) {
-    for p in &c.paths {
-        let ours = p.file_name().is_some_and(|n| n == CLIP_IMAGE_NAME)
-            && p.ancestors().nth(2).and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("uulan-clip-"));
-        if ours {
-            let _ = fs::remove_file(p);
-            if let Some(d) = p.parent() {
-                let _ = fs::remove_dir(d);
-            }
+/// Adds a clip; the oldest ones make room.
+fn keep(clips: &mut VecDeque<Clip>, clip: Clip) {
+    clips.push_back(clip);
+    while clips.len() > SHELF_KEEP {
+        if let Some(old) = clips.pop_front() {
+            drop_image(&old);
         }
+    }
+}
+
+/// Pictures copied here are kept as files of ours (offer_image): gone with their clip, and with
+/// the last one this process's folder.
+fn drop_image(c: &Clip) {
+    if !c.ours {
+        return;
+    }
+    let _dirs = CLIP_IMAGE_DIRS.lock().unwrap();
+    for p in &c.paths {
+        let _ = fs::remove_file(p);
+        for d in p.ancestors().skip(1).take(2) {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+/// A process keeps the pictures copied while it runs in a folder of its own, this and its id,
+/// under the temp folder.
+const CLIP_IMAGE_DIR: &str = "uulan-clip-";
+/// Held while that folder is made or removed: every session of this process has its own `Shelf`.
+static CLIP_IMAGE_DIRS: Mutex<()> = Mutex::new(());
+
+/// Removes the copied pictures of earlier runs that didn't get to it (killed, or the computer was
+/// shut down with a session open). Once at the start, in the background.
+pub fn clean_clip_images() {
+    let _ = std::thread::Builder::new().name("clean-clips".into()).spawn(|| clean_clip_images_in(&std::env::temp_dir()));
+}
+
+fn clean_clip_images_in(temp: &Path) {
+    for e in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let pid = e.file_name().to_str().and_then(|n| n.strip_prefix(CLIP_IMAGE_DIR)?.parse::<u32>().ok());
+        // Another uulan running now (the app beside the host, a second user) still needs its own.
+        if pid.is_some_and(|pid| !process_runs(pid)) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Whether there is a process with this id; true if that can't be told.
+fn process_runs(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let asked = |pid| unsafe { libc::kill(pid, 0) == 0 } || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        i32::try_from(pid).is_ok_and(asked)
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            // One that has ended is still there while somebody holds a handle to it.
+            Ok(p) => {
+                let mut code = 0;
+                let known = GetExitCodeProcess(p, &mut code).is_ok();
+                let _ = CloseHandle(p);
+                !known || code == STILL_ACTIVE.0 as u32
+            }
+            Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -2657,7 +2732,7 @@ mod tests {
         assert_eq!(sanitize("中文目录/测试 (1) [a&b] #2.txt"), ["中文目录", "测试 (1) [a&b] #2.txt"]);
     }
 
-    fn tmpdir(tag: &str) -> PathBuf {
+    pub(super) fn tmpdir(tag: &str) -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Relaxed);
         let d = std::env::temp_dir().join(format!("uulan-files-{tag}-{}-{n}", std::process::id()));
@@ -2704,20 +2779,20 @@ mod tests {
 
     #[test]
     fn rate_over_recent_seconds() {
-        let t = Instant::now();
+        let t = 5_000_000;
         let mut m = Meter::new(t);
         assert_eq!(m.rate(t, 0), 0.0);
-        assert_eq!(m.rate(t + Duration::from_secs(1), 100), 100.0);
-        assert_eq!(m.rate(t + Duration::from_secs(2), 200), 100.0);
+        assert_eq!(m.rate(t + 1_000_000, 100), 100.0);
+        assert_eq!(m.rate(t + 2_000_000, 200), 100.0);
         // Fast for 4 s: the first slow second drops out of the window.
         let mut done = 200;
         for s in 3..=6 {
             done += 1000;
-            m.rate(t + Duration::from_secs(s), done);
+            m.rate(t + s * 1_000_000, done);
         }
-        assert_eq!(m.rate(t + Duration::from_secs(7), done + 1000), 1000.0);
+        assert_eq!(m.rate(t + 7_000_000, done + 1000), 1000.0);
         // Stalled: the rate falls towards 0.
-        assert!(m.rate(t + Duration::from_secs(12), done + 1000) < 400.0);
+        assert!(m.rate(t + 12_000_000, done + 1000) < 400.0);
     }
 
     #[test]
@@ -2801,9 +2876,9 @@ mod tests {
         assert_eq!(mid.log_line(), None);
     }
 
-    type Events = Receiver<FileEvent>;
+    pub(super) type Events = Receiver<FileEvent>;
 
-    fn sink(tx: Sender<FileEvent>) -> EventFn {
+    pub(super) fn sink(tx: Sender<FileEvent>) -> EventFn {
         let tx = Mutex::new(tx);
         Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
@@ -2828,13 +2903,13 @@ mod tests {
     }
 
     /// Saved batches into `d`, staged ones into `d/.stage`.
-    fn to(d: &Path) -> DestFn {
+    pub(super) fn to(d: &Path) -> DestFn {
         let d = d.to_path_buf();
         Arc::new(move |p| if p == Purpose::Save { d.clone() } else { d.join(".stage") })
     }
 
     /// The first event that ends a batch in `dir` (failing the test on a timeout).
-    fn end_of(rx: &Events, dir: Dir) -> FileEvent {
+    pub(super) fn end_of(rx: &Events, dir: Dir) -> FileEvent {
         loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
                 e @ (FileEvent::Done { .. } | FileEvent::Failed { .. } | FileEvent::Cancelled { .. }) => {
@@ -2863,6 +2938,16 @@ mod tests {
             d.clone()
         });
         (dest, srx, gtx)
+    }
+
+    /// Waits until the sending side has the receiver's FILE_CANCEL. Read on before that, and on a
+    /// busy machine the whole batch may have gone by the time it is heard. Nobody reads meanwhile,
+    /// so the sender is stuck on a full socket, or has stopped already.
+    fn heard_cancel(sender: &FileLink) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while sender.0.peer_stop.lock().unwrap().is_none() && sender.0.sending.load(Relaxed) != 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// 64 MiB (sparse): far more than the loopback socket buffers hold.
@@ -2962,6 +3047,7 @@ mod tests {
         assert!(viewer.send(vec![src.join("tree")]));
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(host.cancel(Dir::Recv));
+        heard_cancel(&viewer);
         go.send(()).unwrap();
         assert!(matches!(end_of(&hrx, Dir::Recv), FileEvent::Cancelled { by_peer: false, .. }));
         assert!(matches!(end_of(&vrx, Dir::Send), FileEvent::Cancelled { by_peer: true, .. }));
@@ -3085,6 +3171,7 @@ mod tests {
         assert_eq!(ty, FILE_BATCH);
         let id = Reader::new(&body).u32().unwrap();
         write_msg(&mut raw, FILE_CANCEL, &id.to_le_bytes()).unwrap();
+        heard_cancel(&link);
         // Keep reading so the sender is never stuck on a full socket.
         let reader = std::thread::spawn(move || loop {
             match read_msg(&mut raw) {
@@ -3289,6 +3376,64 @@ mod tests {
         for d in [src, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn copied_pictures_leave_nothing_behind() {
+        let temp = tmpdir("clips");
+        // Dropping a clip takes the process's folder along with the last picture in it.
+        let kept = |id: &str| {
+            let path = temp.join(format!("{CLIP_IMAGE_DIR}1")).join(id).join(CLIP_IMAGE_NAME);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"png").unwrap();
+            Clip { id: 1, paths: vec![path], listing: None, ours: true }
+        };
+        let (a, b) = (kept("1"), kept("2"));
+        drop_image(&a);
+        assert!(b.paths[0].exists());
+        drop_image(&b);
+        assert_eq!(listing(&temp), [""; 0]);
+        // A picture goes when newer copies push it out, copied files as well; those stay.
+        let file = temp.join("a.txt");
+        fs::write(&file, b"mine").unwrap();
+        let shelf = Shelf::default();
+        shelf.offer_image(b"png").unwrap();
+        let picture = shelf.clips.lock().unwrap()[0].paths[0].clone();
+        assert!(picture.exists());
+        for _ in 0..SHELF_KEEP + 1 {
+            shelf.offer(vec![file.clone()]);
+        }
+        assert!(!picture.exists() && file.exists());
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn pictures_of_ended_processes_are_cleaned() {
+        let temp = tmpdir("clean-clips");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        drop(child);
+        let dir = |name: String| {
+            let d = temp.join(name);
+            fs::create_dir_all(d.join("7")).unwrap();
+            fs::write(d.join("7").join(CLIP_IMAGE_NAME), b"png").unwrap();
+            d
+        };
+        let old = dir(format!("{CLIP_IMAGE_DIR}{ended}"));
+        let others = [
+            dir(format!("{CLIP_IMAGE_DIR}{}", std::process::id())),
+            dir(format!("{CLIP_IMAGE_DIR}notes")),
+            dir(format!("my-{CLIP_IMAGE_DIR}{ended}")),
+            dir("uulan-files".into()),
+        ];
+        clean_clip_images_in(&temp);
+        assert!(!old.exists());
+        for d in others {
+            assert!(d.join("7").join(CLIP_IMAGE_NAME).exists(), "{}", d.display());
+        }
+        clean_clip_images_in(&temp.join("not there"));
+        let _ = fs::remove_dir_all(temp);
     }
 
     /// The Windows system host: what the user copied is read as the user (`Browse::access`), a

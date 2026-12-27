@@ -1,0 +1,16 @@
+[package]
+name = "uulan-web-viewer"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jizizr/uulan"
+publish = false
+description = "uulan's viewer core for browsers (WebAssembly); the page is in /web"
+
+[lib]
+# rlib: its tests run natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+uulan-core = { path = "../core" }
+serde_json = "1"

@@ -67,10 +67,13 @@ class SessionService : Service() {
         @Volatile private var wanted = false
         @Volatile private var running = false
         @Volatile private var hostName = ""
+        @Volatile private var screen = false
 
-        fun start(context: Context, name: String) {
-            if (wanted && running && name == hostName) return
+        /** [asScreen]: this phone is that computer's second screen. */
+        fun start(context: Context, name: String, asScreen: Boolean) {
+            if (wanted && running && name == hostName && asScreen == screen) return
             hostName = name
+            screen = asScreen
             if (wanted && running) {
                 runCatching {
                     context.getSystemService(NotificationManager::class.java)
@@ -115,13 +118,13 @@ class SessionService : Service() {
             )
             return Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_session)
-                .setContentTitle(context.getString(R.string.session_notification_title, name.ifBlank { "远程桌面" }))
+                .setContentTitle(context.getString(if (screen) R.string.screen_notification_title else R.string.session_notification_title, name.ifBlank { "远程桌面" }))
                 .setContentText(context.getString(R.string.session_notification_text))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openIntent)
                 .addAction(
-                    Notification.Action.Builder(null, context.getString(R.string.disconnect), disconnectIntent).build(),
+                    Notification.Action.Builder(null, context.getString(if (screen) R.string.screen_end else R.string.disconnect), disconnectIntent).build(),
                 )
                 .build()
         }

@@ -3,6 +3,8 @@
     <string name="app_name">uulan</string>
     <string name="session_channel">远程会话</string>
     <string name="session_notification_title">正在远程控制 %1$s</string>
+    <string name="screen_notification_title">正在当 %1$s 的副屏</string>
+    <string name="screen_end">结束副屏</string>
     <string name="session_notification_text">保持局域网低延迟连接中，点击返回会话</string>
     <string name="transfer_channel">文件传输</string>
     <string name="transfer_notification_title">uulan 文件传输</string>

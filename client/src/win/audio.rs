@@ -1,5 +1,7 @@
 //! Plays the Mac's sound: WASAPI shared mode, event driven, small buffer.
-//! Pulls from whichever connection's AudioQueue is current (none = silence).
+//! Pulls from whichever connection's AudioQueue is current (none = silence). What the device still
+//! holds counts: with little queued it is topped up with just enough for the next period, so a late
+//! packet has until then.
 
 use super::Shared;
 use anyhow::{Context, Result};
@@ -9,15 +11,16 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
+    AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// Requested WASAPI buffer (100 ns units): 20 ms.
 const BUFFER_HNS: i64 = 200_000;
-/// Queued audio we wait for before (re)starting playback, against network jitter.
-const PREBUFFER_MS: u32 = 20;
+/// Queued audio we wait for before starting playback, against network jitter.
+const PREBUFFER_MS: u32 = 30;
 
 unsafe fn default_endpoint_id(en: &IMMDeviceEnumerator) -> Option<String> {
     let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
@@ -31,6 +34,9 @@ pub fn run(shared: &Shared) {
     let _com = super::ComGuard::init();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        // Ahead of the decoder and of whatever else keeps the PC busy.
+        let mut task = 0;
+        let _ = AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task);
     }
     let mut last_err: Option<(String, Instant)> = None;
     let mut backoff_ms = 1000u64;
@@ -99,6 +105,11 @@ fn play(shared: &Shared, last_err: &mut Option<(String, Instant)>, backoff_ms: &
         client.SetEventHandle(event.0)?;
         let frames = client.GetBufferSize()?;
         let render: IAudioRenderClient = client.GetService()?;
+        // What has to be there at every event: the period the device takes next, and half of one
+        // more for when this thread is late.
+        let mut period_hns = 100_000;
+        let _ = client.GetDevicePeriod(Some(&mut period_hns), None);
+        let enough = (period_hns as u64 * 3 / 2 * RATE as u64 / 10_000_000) as u32;
         client.Start()?;
         *last_err = None;
         *backoff_ms = 1000;
@@ -117,16 +128,19 @@ fn play(shared: &Shared, last_err: &mut Option<(String, Instant)>, backoff_ms: &
                 if avail == 0 {
                     continue;
                 }
+                let need = enough.saturating_sub(padding).min(avail) as usize * CHANNELS as usize;
                 let data = render.GetBuffer(avail)?;
                 let out = std::slice::from_raw_parts_mut(data as *mut i16, avail as usize * CHANNELS as usize);
                 let queue = shared.audio.lock().unwrap().clone();
-                match queue {
-                    Some(q) if q.format() == Some((RATE, CHANNELS)) => {
-                        q.pop(out, PREBUFFER_MS);
-                    }
-                    _ => out.fill(0),
+                let mut n = match queue {
+                    Some(q) if q.format() == Some((RATE, CHANNELS)) => q.pull(out, need, PREBUFFER_MS),
+                    _ => 0,
+                };
+                if n == 0 {
+                    out[..need].fill(0);
+                    n = need;
                 }
-                render.ReleaseBuffer(avail, 0)?;
+                render.ReleaseBuffer((n / CHANNELS as usize) as u32, 0)?;
             }
             Ok(())
         })();

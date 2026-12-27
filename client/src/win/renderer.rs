@@ -179,10 +179,16 @@ impl Renderer {
         v.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {
-            v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            // BGRA: the canvas of 4:4:4 region updates, in the screen's colours already.
+            let stream = match in_format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                _ => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            };
+            v1.VideoProcessorSetStreamColorSpace1(&vp, 0, stream);
             v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         } else {
-            // YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1).
+            // YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1); BGRA ignores both
+            // (RGB_Range, bit 1: 0-255).
             let stream = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
             let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             v.VideoProcessorSetStreamColorSpace(&vp, 0, &stream);

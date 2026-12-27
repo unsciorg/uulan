@@ -107,4 +107,7 @@ enum DisplayWake {
         CGGetOnlineDisplayList(n, &ids, &n)
         return Array(ids.prefix(Int(n)))
     }
+
+    /// (CGDisplayIsOnline doesn't tell: for a display that is gone it returns -1.)
+    static func isOnline(_ id: CGDirectDisplayID) -> Bool { onlineDisplays().contains(id) }
 }

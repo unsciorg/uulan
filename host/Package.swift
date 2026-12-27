@@ -31,8 +31,17 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("Metal"),
                 .linkedFramework("VideoToolbox"),
             ]
+        ),
+        // `swift test`: the region compositor's pixels (ViewerRegions.swift) on this Mac's GPU. The Rust
+        // functions CUulan declares aren't linked here (nothing in the tests calls them).
+        .testTarget(
+            name: "UulanAppleCoreTests",
+            dependencies: ["UulanAppleCore"],
+            path: "Tests/UulanAppleCoreTests",
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"])]
         ),
         .target(
             name: "UulanMac",
@@ -40,11 +49,13 @@ let package = Package(
             path: "Sources/UulanMac",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("IOSurface"),
                 .linkedFramework("SystemConfiguration"),
             ]
         ),

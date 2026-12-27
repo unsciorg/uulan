@@ -99,12 +99,36 @@ pub fn spawn(current: String, tx: UnboundedSender<Msg>) {
 
 /// The file to download from the release page for this computer.
 pub fn asset(u: &Update) -> &'static str {
-    match (cfg!(target_os = "macos"), u.nightly) {
-        (true, false) => "uulan-macos-arm64.pkg",
-        (true, true) => "uulan-macos-arm64-nightly.pkg",
-        (false, false) => "uulan-windows-x64-setup.exe",
-        (false, true) => "uulan-windows-x64-nightly-setup.exe",
+    match (cfg!(target_os = "macos"), intel_mac(), u.nightly) {
+        (true, false, false) => "uulan-macos-arm64.pkg",
+        (true, false, true) => "uulan-macos-arm64-nightly.pkg",
+        (true, true, false) => "uulan-macos-x64.pkg",
+        (true, true, true) => "uulan-macos-x64-nightly.pkg",
+        (false, _, false) => "uulan-windows-x64-setup.exe",
+        (false, _, true) => "uulan-windows-x64-nightly-setup.exe",
     }
+}
+
+/// Not where Rosetta runs the Intel build (moved over from an old Mac): the next update is the
+/// Apple silicon one.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn intel_mac() -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    extern "C" {
+        fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *const c_void, new_len: usize) -> c_int;
+    }
+    let mut translated: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>();
+    // SAFETY: an int and its size, as documented. An Intel Mac doesn't know the name.
+    let known = unsafe {
+        sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&raw mut translated).cast(), &mut len, std::ptr::null(), 0) == 0
+    };
+    !(known && translated == 1)
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn intel_mac() -> bool {
+    false
 }
 
 /// 这一版发布页是否直接提供了本机安装包的 HTTPS 下载链接。

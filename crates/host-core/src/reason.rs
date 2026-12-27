@@ -27,3 +27,7 @@ pub fn failed(who: &str, when: &str, e: &anyhow::Error) -> String {
 pub fn host_off(who: &str) -> String {
     format!("{who}上的 uulan 关掉了「允许被控」：在那台电脑的「本机」页打开它")
 }
+
+pub fn no_second_screen(who: &str) -> String {
+    format!("{who}现在加不了副屏：在那台电脑的「副屏」页可以看到缺什么")
+}

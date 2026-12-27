@@ -143,13 +143,27 @@ fn parse_current(s: &str) -> Option<(Semver, Option<String>)> {
     }
 }
 
-/// nightly 说明里这一端那行的提交号：| 桌面端 | [`7902c18`](…/commit/…) | … <!-- nightly:desktop --> |
-fn nightly_sha(body: &str, channel: Channel) -> Option<String> {
-    let line = body.lines().find(|l| l.contains(channel.nightly_marker()))?;
+/// nightly 说明里这一端的那行：| 桌面端 | [`7902c18`](…/commit/…) | 2026-12-18 13:17 | … <!-- nightly:desktop --> |
+fn nightly_row(body: &str, channel: Channel) -> Option<&str> {
+    body.lines().find(|l| l.contains(channel.nightly_marker()))
+}
+
+/// 那行的提交号。
+fn nightly_sha(line: &str) -> Option<String> {
     let start = line.find("[`")? + 2;
     let len = line[start..].find('`')?;
     let sha = &line[start..start + len];
     (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_ascii_lowercase())
+}
+
+/// 那行的「更新时间」里的日期（UTC）："2026-12-18"；还没构建（"—"）时是空的。不能用发布的 published_at：
+/// nightly 一直是同一个发布，每次只换文件和说明，GitHub 记的发布时间停在第一次发布那天。
+fn nightly_date(line: &str) -> String {
+    let is_date = |c: &&str| {
+        let b = c.as_bytes();
+        b.len() >= 10 && b[..10].iter().enumerate().all(|(i, &x)| if i == 4 || i == 7 { x == b'-' } else { x.is_ascii_digit() })
+    };
+    line.split('|').map(str::trim).find(is_date).map(|c| c[..10].to_string()).unwrap_or_default()
 }
 
 /// 更新说明里的前三条要点（"- xxx"），跳过「下载」一节里列文件名的行。
@@ -309,7 +323,8 @@ pub fn check(releases_json: &str, channel: Channel, current: &str) -> Result<Opt
     if let Some(sha) = sha {
         // nightly 版：这一端的 nightly 换了提交，就是有新的测试版。
         let Some(r) = releases.iter().find(|r| r.tag_name == "nightly" && !r.draft) else { return Ok(None) };
-        let Some(latest) = r.body.as_deref().and_then(|b| nightly_sha(b, channel)) else { return Ok(None) };
+        let Some(row) = r.body.as_deref().and_then(|b| nightly_row(b, channel)) else { return Ok(None) };
+        let Some(latest) = nightly_sha(row) else { return Ok(None) };
         if latest.starts_with(&sha) || sha.starts_with(&latest) {
             return Ok(None);
         }
@@ -317,7 +332,7 @@ pub fn check(releases_json: &str, channel: Channel, current: &str) -> Result<Opt
             version: latest[..7].to_string(),
             nightly: true,
             url: r.html_url.clone(),
-            date: date(r),
+            date: nightly_date(row),
             notes: Vec::new(),
             assets: release_assets(r),
         }));
@@ -400,8 +415,11 @@ mod tests {
         let u = check(&list(), Channel::Desktop, "0.4.0-nightly (c103bfa)").unwrap().unwrap();
         assert_eq!((u.version.as_str(), u.nightly, u.label()), ("7902c18", true, "测试版 7902c18".to_string()));
         assert_eq!(u.url, "https://github.com/jizizr/uulan/releases/tag/nightly");
+        // The date is the row's build time, not the release's published_at (the day nightly was first published).
+        assert_eq!(u.date, "2026-12-08");
         // Each platform reads its own row; a platform not built yet has nothing to offer.
-        assert_eq!(check(&list(), Channel::Android, "0.1.0-nightly (c103bfa)").unwrap().unwrap().version, "1234567");
+        let a = check(&list(), Channel::Android, "0.1.0-nightly (c103bfa)").unwrap().unwrap();
+        assert_eq!((a.version.as_str(), a.date.as_str()), ("1234567", ""));
         assert_eq!(check(&list(), Channel::Ios, "0.1.0-nightly (c103bfa)").unwrap(), None);
         // A nightly build is not offered stable releases.
         assert_eq!(check(&list(), Channel::Desktop, "0.3.0-nightly (7902c18)").unwrap(), None);

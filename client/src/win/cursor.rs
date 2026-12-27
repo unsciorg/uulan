@@ -32,10 +32,11 @@ impl Drop for Cursors {
     }
 }
 
-/// Bilinear resize in premultiplied space, returned as straight alpha.
+/// Bilinear resize in premultiplied space, returned as straight alpha. Smaller, it would skip
+/// the thin lines of a text pointer: averaged instead.
 fn resize(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
+    if dw <= sw && dh <= sh {
+        return crate::pixels::resize_bgra(src, (sw, sh), (dw, dh));
     }
     let px = |x: i64, y: i64| -> [f32; 4] {
         let x = x.clamp(0, sw as i64 - 1) as usize;
@@ -98,8 +99,17 @@ unsafe fn build(bgra: &[u8], w: u32, h: u32, hot_x: u32, hot_y: u32) -> Option<H
         return None;
     }
     std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+    // The AND mask leaves the screen alone where the picture is transparent. Windows goes by the
+    // alpha channel instead, unless every alpha is 0: then it takes the picture for one without
+    // alpha, and with an empty mask a hidden remote pointer became a small black square.
     let stride = ((w + 15) / 16 * 2) as usize;
-    let mask_bits = vec![0u8; stride * h as usize];
+    let mut mask_bits = vec![0u8; stride * h as usize];
+    for (i, px) in bgra.chunks_exact(4).take((w * h) as usize).enumerate() {
+        if px[3] == 0 {
+            let (x, y) = (i % w as usize, i / w as usize);
+            mask_bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+        }
+    }
     let mask = CreateBitmap(w as i32, h as i32, 1, 1, Some(mask_bits.as_ptr() as *const _));
     let info = ICONINFO { fIcon: BOOL(0), xHotspot: hot_x, yHotspot: hot_y, hbmMask: mask, hbmColor: color };
     let icon: Option<HICON> = CreateIconIndirect(&info).ok();
@@ -150,5 +160,68 @@ impl Cursors {
         self.built.insert((id, dw), c);
         self.active = Some((id, dw));
         Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+
+    /// The cursor drawn on a white square of 16x16, BGRA.
+    unsafe fn on_white(c: HCURSOR) -> Vec<u8> {
+        let dc = CreateCompatibleDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -16,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(dc, dib);
+        std::ptr::write_bytes(bits as *mut u8, 0xFF, 16 * 16 * 4);
+        DrawIconEx(dc, 0, 0, HICON(c.0), 0, 0, 0, None, DI_NORMAL).unwrap();
+        let _ = GdiFlush();
+        let out = std::slice::from_raw_parts(bits as *const u8, 16 * 16 * 4).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(dib);
+        let _ = DeleteDC(dc);
+        out
+    }
+
+    fn rgb(px: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let i = (y * 16 + x) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    }
+
+    #[test]
+    fn a_hidden_pointer_is_invisible() {
+        // What the host sends when an app hid the pointer: 8x8, all transparent.
+        let mut c = Cursors::default();
+        c.add(1, Shape { w: 8, h: 8, hot_x: 0, hot_y: 0, bgra: vec![0; 8 * 8 * 4] });
+        for scale in [1.0, 1.5] {
+            let px = unsafe { on_white(c.get(1, scale).unwrap()) };
+            for (x, y) in [(0, 0), (4, 4), (7, 7), (15, 15)] {
+                assert_eq!(rgb(&px, x, y), [255; 3], "at {x},{y}, scale {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_keeps_its_transparent_part() {
+        // Opaque red on the left half, transparent on the right.
+        let bgra = (0..64).flat_map(|i| if i % 8 < 4 { [0, 0, 255, 255] } else { [0; 4] }).collect();
+        let mut c = Cursors::default();
+        c.add(1, Shape { w: 8, h: 8, hot_x: 0, hot_y: 0, bgra });
+        let px = unsafe { on_white(c.get(1, 1.0).unwrap()) };
+        assert_eq!(rgb(&px, 1, 1), [0, 0, 255]);
+        assert_eq!(rgb(&px, 6, 6), [255; 3]);
     }
 }

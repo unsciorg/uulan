@@ -81,6 +81,7 @@ impl Clipboard {
     /// The picture copied on the viewer (PNG), fetched: onto this PC's clipboard, unless something
     /// else arrived since `begin_image`.
     pub fn apply_image(&self, gen: u64, png: Vec<u8>) {
+        let png = uulan_core::srgb::as_srgb(png);
         if gen != self.write_gen.load(SeqCst) {
             return;
         }

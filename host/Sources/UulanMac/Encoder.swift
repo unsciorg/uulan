@@ -4,8 +4,7 @@ import Foundation
 import UulanAppleCore
 import VideoToolbox
 
-/// VideoToolbox encoder set up for latency, not compression ratio:
-/// low-latency rate control, real-time, no reordering, MaxFrameDelayCount = 0.
+/// The stream's whole pictures, each through one VideoToolbox session (VTSession), newest first.
 /// Frames come straight from ScreenCaptureKit as IOSurface-backed 420v buffers,
 /// so the CPU never touches pixels.
 final class VideoEncoder: FrameEncoder {
@@ -13,9 +12,8 @@ final class VideoEncoder: FrameEncoder {
 
     let width: Int
     let height: Int
-    let hevc: Bool
     let chroma444: Bool
-    private var session: VTCompressionSession?
+    private var session: VTSession?
     private let output: Output
 
     private let lock = NSLock()
@@ -25,9 +23,6 @@ final class VideoEncoder: FrameEncoder {
     private var satisfiedKeyGen: UInt64 = 0
     private var nextFrameId: UInt32 = 1
 
-    // Current rate targets (owned by encode thread once started).
-    private var currentFps: Int
-    private var currentKbps: Int
     private var pendingRate: (fps: Int?, kbps: Int?)?
 
     // Stats (guarded by lock).
@@ -39,8 +34,6 @@ final class VideoEncoder: FrameEncoder {
     private var encodeSampler = StageSampler(capacity: 512)
     private var pipelineSampler = StageSampler(capacity: 512)
 
-    private(set) var lowLatencyMode = false
-
     /// Just-in-time second submission. The media engine encodes one frame at a time, so a second
     /// frame handed to VT right away only waits in its queue and is ~one encode time stale by the
     /// time it starts (e.g. 4K HEVC measured ~103 fps at ~23 ms capture->output). Holding it in `pending`
@@ -51,9 +44,9 @@ final class VideoEncoder: FrameEncoder {
     private var lastDoneUs: UInt64 = 0       // guarded by lock
     private var svcEstUs: UInt64 = 0         // guarded by lock; EWMA of engine time per frame
 
-    // "Newest frame wins" hand-off from the capture queue. In low-latency mode
-    // VTCompressionSessionEncodeFrame blocks until the frame is encoded, so it must
-    // never run on ScreenCaptureKit's callback queue (that stalls capture).
+    // "Newest frame wins" hand-off from the capture queue. Encoding may block until the frame is
+    // encoded (VTSession.blocks), so it must never run on ScreenCaptureKit's callback queue (that
+    // stalls capture).
     private var pending: (CVPixelBuffer, CMTime, UInt64, UInt64)?   // (pb, pts, captureUs, enqueuedUs)
     private var wakePending = false
     private let wake = DispatchSemaphore(value: 0)
@@ -62,15 +55,11 @@ final class VideoEncoder: FrameEncoder {
     private var invalidated = false
     private var thread: Thread?
 
-    /// Low-latency rate control is used for H.264 up to ~4 MP. Above that (4K) and for HEVC,
-    /// the regular real-time encoder with a flush after every frame is faster on Apple
-    /// silicon (4K HEVC ~10 ms vs ~24 ms) and still has zero frames of pipeline delay.
-    private(set) var flushEachFrame = false
-
     /// Video bytes waiting to be sent, in microseconds at the pacing rate (see `backlogLimitUs`).
     var sendBacklogUs: (() -> UInt64)?
     /// Hold new frames while more than this is waiting to go out (a slow link): the freshest
     /// capture is encoded once it drains instead of stacking up latency. Wired links never get here.
+    /// Same as `BACKLOG_HOLD_US` in host-core (adaptation counts region updates' wait up to it as theirs).
     static let backlogLimitUs: UInt64 = 25_000
 
     /// Frame id of the next encoded frame (ids continue across encoders when the size changes).
@@ -83,30 +72,19 @@ final class VideoEncoder: FrameEncoder {
          output: @escaping Output) throws {
         self.width = width
         self.height = height
-        self.hevc = hevc
         self.nextFrameId = max(1, firstFrameId)
-        self.currentFps = fps
-        self.currentKbps = bitrateKbps
         self.output = output
-
-        // Low-latency rate control for H.264 up to ~4 MP (see `flushEachFrame`).
-        let made: VTSession.Made
+        let session: VTSession
         do {
-            made = try VTSession.make(width: width, height: height, hevc: hevc, chroma444: chroma444, fps: fps,
-                                      kbps: bitrateKbps, lowLatency: !hevc && width * height <= 2560 * 1600)
+            session = try VTSession.open(width: width, height: height, hevc: hevc, chroma444: chroma444, fps: fps,
+                                         kbps: bitrateKbps, use: .video)
         } catch {
             self.chroma444 = false
             throw error
         }
-        session = made.session
-        lowLatencyMode = made.lowLatency
-        // HEVC with RealTime + AllowFrameReordering=false runs async pipelined (inFlight <= 2)
-        // without 3-frame buffering; H.264 still needs a flush per frame here.
-        flushEachFrame = !made.lowLatency && !hevc
-        self.chroma444 = made.chroma444
-        let modeName = lowLatencyMode ? "low-latency" : (flushEachFrame ? "flush-each-frame" : "async-pipelined")
-        let codecName = hevc ? (made.chroma444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
-        log("encoder: \(codecName) \(width)x\(height)@\(fps) \(bitrateKbps)kbps hw=\(made.hardware) mode=\(modeName)")
+        self.session = session
+        self.chroma444 = session.chroma444
+        log("encoder: \(session.codecName) \(width)x\(height)@\(fps) \(bitrateKbps)kbps hw=\(session.hardware) mode=\(session.mode.rawValue)")
         startThread()
     }
 
@@ -190,16 +168,12 @@ final class VideoEncoder: FrameEncoder {
                 }
                 self.lock.unlock()
                 if !run {
-                    if let s = self.session {
-                        VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
-                        VTCompressionSessionInvalidate(s)
-                        self.session = nil
-                    }
+                    self.session?.close()
+                    self.session = nil
                     return
                 }
-                if let ru = rateUpdate {
-                    self.applyRateOnEncodeThread(fps: ru.fps, bitrateKbps: ru.kbps)
-                }
+                if let kbps = rateUpdate?.kbps { self.session?.setRate(kbps) }
+                if let fps = rateUpdate?.fps { self.session?.setFps(fps) }
                 if let (pb, pts, cap, enq) = job {
                     self.encode(pb, pts: pts, captureUs: cap, enqueuedUs: enq)
                 }
@@ -209,18 +183,6 @@ final class VideoEncoder: FrameEncoder {
         t.qualityOfService = .userInteractive
         t.start()
         thread = t
-    }
-
-    private func applyRateOnEncodeThread(fps: Int?, bitrateKbps: Int?) {
-        guard let session = session else { return }
-        if let newKbps = bitrateKbps, newKbps != currentKbps {
-            VTSession.setRate(session, from: currentKbps, to: newKbps)
-            currentKbps = newKbps
-        }
-        if let newFps = fps, newFps != currentFps {
-            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: newFps))
-            currentFps = newFps
-        }
     }
 
     func requestKeyframe() {
@@ -248,17 +210,8 @@ final class VideoEncoder: FrameEncoder {
         encQueueSampler.record(encQueueUs)
         lock.unlock()
 
-        let props: CFDictionary? = needKey
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
-        let st = VTCompressionSessionEncodeFrame(
-            session, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: .invalid,
-            frameProperties: props, infoFlagsOut: nil
-        ) { [weak self] status, flags, sbuf in
-            self?.handleOutput(status: status, flags: flags, sbuf: sbuf, captureUs: captureUs, submitUs: submitUs, reqKeyGen: reqGen, requestedKey: needKey)
-        }
-        if st == noErr && flushEachFrame {
-            // Forces the encoder to emit this frame now instead of holding ~3 frames.
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts)
+        let st = session.encode(pixelBuffer, pts: pts, key: needKey) { [weak self] sbuf in
+            self?.handleOutput(session, sbuf, captureUs: captureUs, submitUs: submitUs, reqKeyGen: reqGen, requestedKey: needKey)
         }
         if st != noErr {
             lock.lock()
@@ -272,12 +225,12 @@ final class VideoEncoder: FrameEncoder {
         }
     }
 
-    private func handleOutput(status: OSStatus, flags: VTEncodeInfoFlags, sbuf: CMSampleBuffer?, captureUs: UInt64, submitUs: UInt64, reqKeyGen: UInt64, requestedKey: Bool) {
+    private func handleOutput(_ session: VTSession, _ sbuf: CMSampleBuffer?, captureUs: UInt64, submitUs: UInt64, reqKeyGen: UInt64, requestedKey: Bool) {
         // Timestamp VT completion immediately before Annex-B conversion.
         let vtDoneUs = Clock.nowUs()
         lock.lock()
         inFlight -= 1
-        let validOut = (status == noErr && !flags.contains(.frameDropped) && sbuf != nil)
+        let validOut = sbuf != nil
         // Engine time for this frame: from when it could start (submitted, or previous done).
         let startUs = max(submitUs, lastDoneUs)
         let svcUs = vtDoneUs > startUs ? vtDoneUs - startUs : 0
@@ -294,7 +247,7 @@ final class VideoEncoder: FrameEncoder {
         lock.unlock()
         if shouldWake { wake.signal() }
 
-        guard validOut, let sbuf = sbuf, let (out, isKey) = VTSession.annexB(sbuf, hevc: hevc) else { return }
+        guard let sbuf, let (out, isKey) = session.annexB(sbuf) else { return }
 
         let handoffUs = Clock.nowUs()
         let encUs = vtDoneUs > submitUs ? vtDoneUs - submitUs : 0

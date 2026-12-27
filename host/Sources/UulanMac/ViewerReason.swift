@@ -7,6 +7,7 @@ import UulanAppleCore
 enum ViewerReason {
     static let noScreenRecording = "对方 Mac 没有给 uulan「屏幕录制」权限：在那台 Mac 的 系统设置 › 隐私与安全性 › 屏幕与系统录音 里打开 uulan，然后重新打开 uulan"
     static let noDisplay = "对方 Mac 没有能抓的显示器：屏幕睡眠了没能唤醒，或合上了盖子又没接外接显示器"
+    static let noVirtualDisplay = "对方 Mac 没能给副屏建出虚拟显示器：在那台 Mac 上重新打开 uulan 再试，不行就重启电脑"
     static let badHello = "对方 Mac 没看懂这边发的连接请求：两边的 uulan 版本可能不一致，请都更新到最新版"
     static let replaced = "另一台设备同时连接了对方 Mac，这次连接被顶替了"
     static let stoppedFromMenu = "对方在 Mac 菜单栏的屏幕共享菜单里停止了共享"

@@ -221,8 +221,17 @@ final class InputInjector {
         }
     }
 
-    /// dx/dy in 1/120 wheel notches (Windows WHEEL_DELTA units).
-    func scroll(dx: Int16, dy: Int16) {
+    /// What Mos (a smooth-scrolling tool) writes into eventSourceUserData of the scroll events it
+    /// posts itself, and passes on untouched when it sees it again (Mos 4.0.1+). Mos only leaves a
+    /// trackpad alone (it has phases); every other scroll it takes for wheel notches and plays
+    /// each one as a long smooth scroll of its own, so the many small steps of a remote trackpad
+    /// or touch drag ran many times too far.
+    private static let mosSmoothedMarker: Int64 = 0x4D4F_5353_4D4F_4F54   // "MOSSMOOT"
+
+    /// dx/dy in 1/120 wheel notches (Windows WHEEL_DELTA units). `precise`: continuous scrolling
+    /// (the viewer's trackpad or touch screen), already smooth: marked so Mos leaves it as it is.
+    /// Wheel notches stay unmarked, for Mos to smooth like the Mac's own wheel.
+    func scroll(dx: Int16, dy: Int16, precise: Bool) {
         RemoteActivity.poke()
         lock.lock(); defer { lock.unlock() }
         scrollAccY += Double(dy) * scrollScale
@@ -235,6 +244,7 @@ final class InputInjector {
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                wheel1: iy, wheel2: ix, wheel3: 0) else { return }
         applyModifiersLocked(to: ev)
+        if precise { ev.setIntegerValueField(.eventSourceUserData, value: Self.mosSmoothedMarker) }
         ev.post(tap: .cgSessionEventTap)
     }
 

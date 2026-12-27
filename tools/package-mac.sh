@@ -3,6 +3,8 @@
 # dist/uulan for running from Terminal.
 #   tools/package-mac.sh              build (release), package, sign
 #   tools/package-mac.sh --no-build   package what target/release already has
+#   tools/package-mac.sh --intel      for Intel Macs, as dist/intel/uulan.app (also with --no-build).
+#                                     Needs `rustup target add x86_64-apple-darwin`.
 #
 # macOS ties the Screen Recording / Accessibility grants to the bundle id and the signing
 # certificate. Releases are signed with uulan's own certificate ("uulan Release Signing", the
@@ -19,13 +21,19 @@
 # $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan).
 set -eu
 ROOT=${0:A:h:h}
-DIST=$ROOT/dist
-BIN=$ROOT/target/release/uulan
+zparseopts -D -F -- -no-build=no_build -intel=intel || exit 2
+DIST=$ROOT/dist${intel:+/intel}
+BIN=$ROOT/target/${intel:+x86_64-apple-darwin/}release/uulan
 APP=$DIST/uulan.app
 cd $ROOT
 
-if [[ ${1:-} != --no-build ]]; then
-  cargo build --release -p uulan
+if [[ -z $no_build ]]; then
+  if [[ -n $intel ]]; then
+    # (Without it: 10.12, rustc's own.)
+    MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p uulan --target x86_64-apple-darwin
+  else
+    cargo build --release -p uulan
+  fi
 fi
 [[ -x $BIN ]] || { echo "no $BIN: build first"; exit 1; }
 
@@ -37,9 +45,6 @@ rm -rf $tmp
 mkdir -p $tmp/Contents/MacOS $tmp/Contents/Resources
 cp $BIN $tmp/Contents/MacOS/uulan
 cp client/macos/AppIcon.icns $tmp/Contents/Resources/
-# 开机启动 (SMAppService.agent): starts the app in the menu bar at login.
-mkdir -p $tmp/Contents/Library/LaunchAgents
-cp client/macos/login.plist $tmp/Contents/Library/LaunchAgents/io.github.jizizr.uulan.login.plist
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" client/macos/Info.plist > $tmp/Contents/Info.plist
 printf 'APPL????' > $tmp/Contents/PkgInfo
 if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then
@@ -101,7 +106,7 @@ else
   mv $tmp $APP
 fi
 cp $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
-echo "dist/uulan.app $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
+echo "${APP#$ROOT/} $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
 if [[ -n $running ]]; then
   echo "uulan (pid ${running% }) still runs the previous build: quit and reopen it to use this one"
 fi

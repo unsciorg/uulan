@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO};
 
 /// NV12 surfaces handed to the encoder in turn (an async encoder may still read the previous ones).
 const RING: usize = 6;
@@ -120,13 +120,15 @@ unsafe fn device_for(
 }
 
 /// Where the pointer is drawn into the picture: its cursor handle, top-left corner in `src`,
-/// and scan-out rotation (so switching between GDI snapshot and DXGI scan-out invalidates it).
+/// scan-out rotation (so switching between GDI snapshot and DXGI scan-out invalidates it) and
+/// the width of its lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PointerAt {
     cursor: usize,
     x: i32,
     y: i32,
     turns: u8,
+    stroke: u32,
 }
 
 struct DrawnPointer {
@@ -144,6 +146,9 @@ struct Pointer {
     /// Pre-rotated pointer images keyed by (cursor handle, scanout_turns) for rotated monitors.
     rotated: HashMap<(usize, u8), Rc<Shape>>,
     drawn: Option<DrawnPointer>,
+    /// How wide the images draw the one-pixel lines of the text pointer: the picture is made
+    /// smaller with the pointer in it, which would leave little of them (0: not set yet).
+    stroke: u32,
     /// 128×128 readback texture for the pixels under the pointer (render() caps shapes at 128).
     staging: Option<(ID3D11Texture2D, DXGI_FORMAT)>,
     /// Rate-limit transient draw failures without permanently disabling cursor_in_video.
@@ -175,6 +180,12 @@ impl std::fmt::Display for SecureDesktop {
 
 impl std::error::Error for SecureDesktop {}
 
+/// How long until a capture that isn't there `since` then is tried again: often while the monitors
+/// are changing, four times a second through a lock screen or a game in exclusive fullscreen.
+pub fn retry_after(since: Instant) -> Duration {
+    Duration::from_millis(if since.elapsed() < Duration::from_secs(2) { 60 } else { 250 })
+}
+
 pub struct Capture {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -185,6 +196,8 @@ pub struct Capture {
     pub software: bool,
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
+    /// When `dup` went, and when it is asked for again.
+    lost_at: Instant,
     retry_at: Option<Instant>,
     rotation: DXGI_MODE_ROTATION,
     /// Our copy of the newest desktop image (the duplication surface must be released quickly).
@@ -224,7 +237,7 @@ impl Capture {
     pub fn new(d: &Display) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
-            let (adapter, output) = displays::open(d)
+            let (adapter, output) = displays::open(&d.device)
                 .ok_or_else(|| super::reason::err(format!("对方电脑的显示器「{}」断开或关掉了，换一块显示器再连", d.name)))?;
             let desc = adapter.GetDesc1()?;
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
@@ -253,6 +266,7 @@ impl Capture {
                 output,
                 dup: None,
                 retry_at: None,
+                lost_at: t0,
                 rotation: DXGI_MODE_ROTATION_IDENTITY,
                 src: None,
                 src_format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -325,20 +339,26 @@ impl Capture {
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<u64>> {
         unsafe {
             if self.dup.is_none() {
-                // Lost (mode change, UAC / lock screen, exclusive fullscreen): retry every 250 ms.
+                // Lost (mode change, UAC / lock screen, exclusive fullscreen): tried again until it is back.
                 if self.retry_at.is_some_and(|t| Instant::now() < t) {
                     std::thread::sleep(Duration::from_millis(timeout_ms.min(20) as u64));
                     return Ok(None);
                 }
                 // The system host: the lock screen / UAC prompt is on another desktop.
                 super::desktop::follow();
+                // An output goes on telling what its factory saw when it was made. HDR switched on
+                // during a session is a mode change that ends up here, and it went unnoticed: the
+                // picture stayed overexposed (hdr.rs).
+                if let Some((_, output)) = displays::open(&self.gdi_name) {
+                    self.output = output;
+                }
                 if let Err(e) = self.duplicate() {
                     self.secure_desktop = e.is::<SecureDesktop>();
                     if !self.lost_logged {
                         super::log(format!("capture unavailable, retrying: {e}"));
                         self.lost_logged = true;
                     }
-                    self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    self.retry_at = Some(Instant::now() + retry_after(self.lost_at));
                     return Ok(None);
                 }
                 super::log("capture resumed");
@@ -369,6 +389,7 @@ impl Capture {
                 }
                 super::log(format!("capture lost: {e}"));
                 self.dup = None;
+                self.lost_at = Instant::now();
                 self.lost_logged = true;
                 return Ok(None);
             }
@@ -431,6 +452,11 @@ impl Capture {
         self.src.is_some()
     }
 
+    /// No desktop duplication at the moment: `acquire` keeps trying to get it back.
+    pub fn lost(&self) -> bool {
+        self.dup.is_none()
+    }
+
     /// Quarter turns clockwise needed to make `src` upright (0 when already upright or GDI snapshot).
     fn scanout_turns(&self) -> u8 {
         if self.src_rotated {
@@ -454,10 +480,9 @@ impl Capture {
         }
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         GetCursorInfo(&mut ci).ok()?;
-        if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
-            return None;
-        }
-        let key = ci.hCursor.0 as usize;
+        let cursor = super::mouse::visible(&ci)?;
+        let key = cursor.0 as usize;
+        let stroke = self.pointer.stroke;
         if self.pointer.shapes.len() > 64 {
             self.pointer.shapes.clear();
             self.pointer.rotated.clear();
@@ -466,7 +491,7 @@ impl Capture {
             .pointer
             .shapes
             .entry(key)
-            .or_insert_with(|| super::cursor::render(ci.hCursor, 1.0).map(Rc::new))
+            .or_insert_with(|| super::mouse::render(cursor, 1.0, stroke).map(Rc::new))
             .clone()?;
         let ux = ci.ptScreenPos.x - self.origin.0 - base.hot.0 as i32;
         let uy = ci.ptScreenPos.y - self.origin.1 - base.hot.1 as i32;
@@ -492,7 +517,7 @@ impl Capture {
                 })
                 .clone()
         };
-        Some((PointerAt { cursor: key, x, y, turns }, shape))
+        Some((PointerAt { cursor: key, x, y, turns, stroke }, shape))
     }
 
     /// The pointer moved or changed since it was last drawn into the picture: time for a new
@@ -505,10 +530,18 @@ impl Capture {
         now != self.pointer.drawn.as_ref().map(|d| d.at)
     }
 
-    /// Puts the pointer into `src` where it is now (and the desktop back where it was).
-    fn update_pointer(&mut self) {
+    /// Puts the pointer into `src` where it is now (and the desktop back where it was), for a
+    /// picture of `w`×`h`.
+    fn update_pointer(&mut self, w: u32, h: u32) {
         if !self.cursor_in_video {
             return;
+        }
+        let desktop = self.src.as_ref().map_or(0, |s| s.1.max(s.2));
+        let stroke = crate::pixels::stroke_for(desktop, w.max(h));
+        if stroke != self.pointer.stroke {
+            self.pointer.stroke = stroke;
+            self.pointer.shapes.clear();
+            self.pointer.rotated.clear();
         }
         match unsafe { self.draw_pointer() } {
             Ok(()) => self.pointer.err_logged = false,
@@ -582,7 +615,7 @@ impl Capture {
     pub fn convert_cpu(&mut self, w: u32, h: u32) -> Result<&[u8]> {
         unsafe {
             let (src, sw, sh) = self.src.clone().ok_or_else(|| anyhow!("no desktop image yet"))?;
-            self.update_pointer();
+            self.update_pointer(w, h);
             if self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM && self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
                 return Err(anyhow!("desktop image format {:?} is not BGRA", self.src_format));
             }
@@ -724,7 +757,7 @@ impl Capture {
     pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
-            self.update_pointer();
+            self.update_pointer(w, h);
             let vctx = self.video.as_ref().map(|v| v.1.clone()).ok_or_else(|| anyhow!("no GPU video processor"))?;
             let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
             let rotated = self.src_rotated;
@@ -869,5 +902,36 @@ impl Capture {
             }
         }
         Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, next: 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+    /// As after a mode change: a picture again, from the output as it is now.
+    #[test]
+    #[ignore = "needs a GPU and the desktop of whoever is signed in"]
+    fn gpu_capture_comes_back() -> Result<()> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let monitors = displays::all();
+        assert!(!monitors.is_empty());
+        for d in &monitors {
+            let mut c = Capture::new(d)?;
+            let native = c.native;
+            for _ in 0..3 {
+                let before = c.output.clone();
+                c.dup = None;
+                let t = Instant::now();
+                assert!((0..200).any(|_| matches!(c.acquire(10), Ok(Some(_)))), "no picture of {} any more", d.name);
+                assert!(c.output != before, "{} is still the output of before", d.name);
+                assert_eq!(c.native, native);
+                println!("{} ({}): back after {:.0} ms, HDR {}", d.name, d.device, t.elapsed().as_secs_f64() * 1e3, super::super::hdr::active(&c.output));
+            }
+        }
+        Ok(())
     }
 }

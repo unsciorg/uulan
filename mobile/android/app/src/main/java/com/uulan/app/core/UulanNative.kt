@@ -30,6 +30,8 @@ object UulanNative {
     const val EV_NOTICE = 8
     const val EV_TRANSFER = 9
     const val EV_CHROMA = 10
+    /** a = the side this second screen is on (0: the computer has no other display), data = SecondScreenWords. */
+    const val EV_SECOND_SCREEN = 11
 
     /** EV_CLOSED flags in parameter `a`. */
     const val CLOSE_RETRY_RECOMMENDED = 1
@@ -60,6 +62,7 @@ object UulanNative {
     const val CAP_VIRTUAL_DISPLAY = 1 shl 7
     const val CAP_INPUT_BLOCKED = 1 shl 8
     const val CAP_STREAM_RESIZE = 1 shl 9
+    const val CAP_SECOND_SCREEN = 1 shl 12
 
     const val BUTTON_LEFT = 0
     const val BUTTON_RIGHT = 1
@@ -100,6 +103,29 @@ object UulanNative {
         hevcAvailable: Boolean,
     ): String
 
+    /** [buildParams] for being the second screen (副屏) of a computer: [screenW]×[screenH] held the way it is now. */
+    @JvmStatic external fun secondScreenParams(
+        settingsJson: String,
+        password: String,
+        hostOs: Int,
+        screenW: Int,
+        screenH: Int,
+        scale: Int,
+        deviceName: String,
+        hevcAvailable: Boolean,
+    ): String
+
+    /** What the two ways to use a computer are called, the sides and the text sizes (SecondScreenLabels). */
+    @JvmStatic external fun secondScreenLabels(): String
+
+    /** Whether touches, the mouse and the keyboard here work the host. */
+    @JvmStatic external fun netSetInput(handle: Long, on: Boolean)
+
+    @JvmStatic external fun netMoveSecondScreen(handle: Long, side: Int)
+
+    /** The person ended it: before netClose, so that the computer takes the display away at once. */
+    @JvmStatic external fun netEndSecondScreen(handle: Long)
+
     @JvmStatic external fun netConnect(paramsJson: String): Long
 
     @JvmStatic external fun netInfo(handle: Long): String
@@ -107,6 +133,12 @@ object UulanNative {
     @JvmStatic external fun netStart(handle: Long, callback: UulanCallback)
 
     @JvmStatic external fun netClose(handle: Long)
+
+    /**
+     * Closes it to connect again right away: the host's privacy screen stays as it is meanwhile.
+     * Returns `resume` for that netConnect's parameters.
+     */
+    @JvmStatic external fun netLeave(handle: Long): String
 
     @JvmStatic external fun netFree(handle: Long)
 
@@ -127,7 +159,7 @@ object UulanNative {
         here: Boolean,
     )
 
-    @JvmStatic external fun netScroll(handle: Long, dx: Int, dy: Int)
+    @JvmStatic external fun netScroll(handle: Long, dx: Int, dy: Int, precise: Boolean)
 
     @JvmStatic external fun netReleaseAll(handle: Long)
 
@@ -147,7 +179,7 @@ object UulanNative {
     @JvmStatic external fun netPrivacyMode(handle: Long, mode: Int)
 
     /** 超级屏's sizes: JSON [{index, label, width, height, scale}] (0 x 0: this phone's screen). */
-    @JvmStatic external fun superScreens(): String
+    @JvmStatic external fun superScreens(hostOs: Int): String
 
     /** Picks 超级屏 size [index] (picked again: off); returns the note to show. */
     @JvmStatic external fun netSuperScreen(handle: Long, index: Int): String

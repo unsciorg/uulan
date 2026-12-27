@@ -20,6 +20,7 @@ struct MobileStatsSnapshot {
     var fps: Int = 0
     var rttMs: Int = 0
     var mbps: Double = 0.0
+    var videoTcp: Bool = false
 }
 
 @MainActor
@@ -28,11 +29,13 @@ final class SessionViewModel: ObservableObject {
     @Published var settings: UulanConnectionSettings
     @Published var mobilePrefs: MobileControlPrefs {
         didSet {
-            UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake && !isClosed
+            UIApplication.shared.isIdleTimerDisabled = keepsAwake && !isClosed
             onMobilePrefsChanged(mobilePrefs)
         }
     }
     @Published var inputMode: TouchInputMode
+    /// 仅观看: the picture goes on, nothing is sent to the host.
+    @Published private(set) var viewOnly = false
     @Published var showStats: Bool {
         didSet { onSettingsChanged(settings, showStats) }
     }
@@ -44,10 +47,9 @@ final class SessionViewModel: ObservableObject {
     @Published var coveredBottomPoints: CGFloat = 0
     @Published private(set) var privacyState: UInt8 = P.privacyOff
     @Published private(set) var privacySupported = true
-    /// 超级屏: the index into MobileBridge.superScreenLabels that is on, or -1.
+    /// 超级屏: the index (see MobileBridge.superScreens) that is on, or -1.
     @Published private(set) var superScreen = -1
     @Published var gameMode = false
-    @Published var showVirtualMouse = false
     @Published var hasPrivacyImage: Bool = MobileBridge.hasPrivacyImage()
     @Published private(set) var toastMessage: String?
     @Published private(set) var transferRows: [TransferRowModel] = []
@@ -55,21 +57,32 @@ final class SessionViewModel: ObservableObject {
     @Published var zoomScale: CGFloat = 1.0
 
     @Published var showControlPanel = false
+    /// The keyboard dock at the bottom, on one of its two tabs.
     @Published var showKeyboard = false
-    @Published var showModifierBar = false
+    @Published var keyboardTab: KeyboardTab = .ime
     @Published var stickyModifiers: Set<UInt16> = []
     @Published var showRemoteFilesSheet = false
     @Published var showDocumentPicker = false
     @Published var browsePath: String = ""
 
+    /// 副屏: this device only shows the computer's extra display. Nil: it controls the computer.
+    @Published private(set) var secondScreen: SecondScreenUse?
+    /// Where the screen is and what to say about it, once the computer has it.
+    @Published private(set) var place: SecondScreenPlace?
+    /// Counts touches (clicks, keys) made here while input is off.
+    @Published private(set) var handsOffCount = 0
+    /// Touches, the mouse and the keyboard here go to the computer.
+    var inputOn: Bool { secondScreen?.input ?? true }
+
     /// Callback invoked whenever the remote cursor shape or selection updates.
     var onCursorUpdated: ((RemoteCursorShape?, CGSize) -> Void)?
-    /// Callback invoked to reset zoom/pan on the video view.
-    var onResetZoom: (() -> Void)?
-    /// Virtual mouse callbacks routed to RemoteDisplayUIView.
-    var onVirtualMouseMove: ((CGPoint, CFTimeInterval) -> Void)?
-    var onVirtualMouseButton: ((UInt8, Bool) -> Void)?
-    var onVirtualMouseWheel: ((Int16) -> Void)?
+    /// 完整显示 / 铺满屏幕 on the video view.
+    var onShowWhole: (() -> Void)?
+    var onFillScreen: (() -> Void)?
+    /// The on-screen mouse buttons, routed to RemoteDisplayUIView (it knows where the pointer is).
+    var onMouseMove: ((CGPoint, CFTimeInterval) -> Void)?
+    var onMouseButton: ((UInt8, Bool) -> Void)?
+    var onMouseWheel: ((Int16) -> Void)?
 
     let renderer: VideoRenderer
     private(set) var session: ViewerSession
@@ -83,8 +96,6 @@ final class SessionViewModel: ObservableObject {
 
     private var cursorShapes: [UInt32: RemoteCursorShape] = [:]
     private var cursorId: UInt32?
-    /// The privacy mode to ask for again after a reconnect (P.privacyMode*).
-    private var privacyDesired = P.privacyModeOff
     private var isClosed = false
     private var statsTimer: Timer?
     private var toastTimer: Timer?
@@ -107,10 +118,20 @@ final class SessionViewModel: ObservableObject {
     /// Counts clipboard changes on either side: a picture still being fetched is dropped when it moves.
     private var hostClipGen: UInt64 = 0
 
+    private let onSecondScreenChanged: (SecondScreenUse) -> Void
     private let onSettingsChanged: (UulanConnectionSettings, Bool) -> Void
     private let onMobilePrefsChanged: (MobileControlPrefs) -> Void
     private let onClosed: (String?) -> Void
     private var closeReason: String?
+
+    /// Where the user's own input goes: nowhere while only watching.
+    var input: ViewerSession? { viewOnly ? nil : session }
+
+    /// Zoomed in past the whole picture.
+    var isZoomed: Bool { zoomScale > 1.02 }
+
+    /// A second screen is looked at without being touched.
+    private var keepsAwake: Bool { mobilePrefs.keepScreenAwake || secondScreen != nil }
 
     var swapCmdCtrl: Bool {
         settings.swapCtrlCmd && info.hostOS == P.osWindows
@@ -121,6 +142,8 @@ final class SessionViewModel: ObservableObject {
         initialSettings: UulanConnectionSettings,
         mobilePrefs: MobileControlPrefs,
         showStats: Bool,
+        secondScreen: SecondScreenUse? = nil,
+        onSecondScreenChanged: @escaping (SecondScreenUse) -> Void = { _ in },
         onSettingsChanged: @escaping (UulanConnectionSettings, Bool) -> Void,
         onMobilePrefsChanged: @escaping (MobileControlPrefs) -> Void,
         onClosed: @escaping (String?) -> Void
@@ -129,7 +152,10 @@ final class SessionViewModel: ObservableObject {
         self.info = session.info
         self.settings = initialSettings
         self.mobilePrefs = mobilePrefs
-        self.inputMode = mobilePrefs.defaultInputMode
+        self.secondScreen = secondScreen
+        self.onSecondScreenChanged = onSecondScreenChanged
+        // A second screen is touched where it is meant.
+        self.inputMode = secondScreen == nil ? mobilePrefs.defaultInputMode : .directTouch
         self.showStats = showStats
         self.streamSize = CGSize(width: max(session.info.width, 16), height: max(session.info.height, 9))
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
@@ -147,12 +173,13 @@ final class SessionViewModel: ObservableObject {
         setupObservers()
         wireSession(session)
         session.start()
+        if let secondScreen { session.setInput(secondScreen.input) }
         MobileBridge.bindViewer(viewerId: viewerId, sessionHandle: session.rawHandle)
-        if session.info.fileBrowse || session.info.fileClip {
+        if secondScreen == nil, session.info.fileBrowse || session.info.fileClip {
             ensureFileLinkAsync()
         }
         startStatsTimer()
-        UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake
+        UIApplication.shared.isIdleTimerDisabled = keepsAwake
     }
 
     deinit {
@@ -248,7 +275,8 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    private func detachCurrentSession() {
+    /// `comingBack`: for a reconnect, which goes on with what this returns.
+    private func detachCurrentSession(comingBack: Bool) -> String? {
         let old = session
         old.onFrame = nil
         old.onEvent = nil
@@ -258,7 +286,9 @@ final class SessionViewModel: ObservableObject {
         let vid = viewerId
         fileLinkToken = 0
         fileQueue.async { ViewerSession.closeViewerFileLink(viewerId: vid) }
+        if comingBack { return old.leave() }
         old.close()
+        return nil
     }
 
     private func attachNewSession(_ next: ViewerSession) {
@@ -279,17 +309,15 @@ final class SessionViewModel: ObservableObject {
 
         wireSession(next)
         next.start()
+        if let secondScreen { next.setInput(secondScreen.input) }
         let vid = viewerId
         // Holds the session until the bind has run: fileQueue may still be busy with a long
         // fetch, and a session freed in the meantime left a dangling handle here.
         fileQueue.async { [next] in
             MobileBridge.bindViewer(viewerId: vid, sessionHandle: next.rawHandle)
         }
-        if next.info.fileBrowse || next.info.fileClip {
+        if secondScreen == nil, next.info.fileBrowse || next.info.fileClip {
             ensureFileLinkAsync()
-        }
-        if privacyDesired != P.privacyModeOff {
-            next.privacy(privacyDesired)
         }
         if currentViewportPixels.0 > 0, currentViewportPixels.1 > 0 {
             updateViewportPixels(width: currentViewportPixels.0, height: currentViewportPixels.1)
@@ -308,7 +336,10 @@ final class SessionViewModel: ObservableObject {
         toastTimer = nil
         UIApplication.shared.isIdleTimerDisabled = false
         cleanupStagedSendURLs()
-        detachCurrentSession()
+        ScreenOrientation.reset()
+        // Ended here by the person: the computer takes the display away at once.
+        if reason == nil, secondScreen != nil { session.endSecondScreen() }
+        _ = detachCurrentSession(comingBack: false)
         onClosed(closeReason)
     }
 
@@ -335,11 +366,6 @@ final class SessionViewModel: ObservableObject {
             privacyState = state
             privacySupported = (state != P.privacyUnsupported)
             superScreen = session.superScreenCurrent
-            switch state {
-            case P.privacyOn: privacyDesired = P.privacyModeCover
-            case P.privacyDisplaysOff: privacyDesired = P.privacyModeDisplaysOff
-            default: privacyDesired = P.privacyModeOff
-            }
             // The note comes from the shared Rust code (it also falls back for older hosts).
             if !note.isEmpty { showToast(note, duration: min(max(Double(note.count) * 0.15, 3.5), 10.0)) }
         case let .notice(text):
@@ -369,12 +395,15 @@ final class SessionViewModel: ObservableObject {
                     chroma444: info.chroma444,
                     fps: Double(statsSnapshot.fps),
                     rttUs: UInt64(max(0, statsSnapshot.rttMs)) * 1000,
-                    mbps: statsSnapshot.mbps
+                    mbps: statsSnapshot.mbps,
+                    videoTcp: statsSnapshot.videoTcp
                 )
             }
             if !chroma444 {
                 showToast("对方已从 4:4:4 降级为 4:2:0", duration: 4.0)
             }
+        case let .secondScreen(next):
+            place = next
         case let .closed(reason):
             let flags = session.closeFlags
             if flags.retryRecommended && !flags.byHostBye {
@@ -393,18 +422,17 @@ final class SessionViewModel: ObservableObject {
         guard !isClosed, !isReconnecting else { return }
         let now = Clock.nowUs()
         guard lastAutoReconnectUs == 0 || now &- lastAutoReconnectUs >= 10_000_000 else {
-            disconnect(reason: "连接已断开：\(reason)")
+            disconnect(reason: reason)
             return
         }
         lastAutoReconnectUs = now
         isReconnecting = true
         showToast("连接中断，正在重连…（\(reason)）", duration: 6.0)
-        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
         reconnectCoordinator.reconnectAuto(
             tries: 3,
-            screen: ViewerSession.localScreen,
-            viewport: vp,
-            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            screen: secondScreen == nil ? ViewerSession.localScreen : nil,
+            viewport: knownViewport,
+            detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] _ in
                 guard let self else { return }
@@ -414,7 +442,7 @@ final class SessionViewModel: ObservableObject {
             onFatalFailure: { [weak self] errMsg in
                 guard let self else { return }
                 self.isReconnecting = false
-                self.disconnect(reason: "连接已断开：\(reason)\n重连失败：\(errMsg)")
+                self.disconnect(reason: "\(reason)\n重连失败：\(errMsg)")
             }
         )
     }
@@ -444,8 +472,13 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: - Viewport & Stats
 
+    /// The picture's area for the host. A second screen's display has its size already.
+    private var knownViewport: (width: Int, height: Int)? {
+        secondScreen == nil && currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
+    }
+
     func updateViewportPixels(width: Int, height: Int) {
-        guard !isClosed, width >= 64, height >= 64 else { return }
+        guard !isClosed, secondScreen == nil, width >= 64, height >= 64 else { return }
         currentViewportPixels = (width, height)
         let next = (width, height)
         guard next != lastViewport else { return }
@@ -479,7 +512,8 @@ final class SessionViewModel: ObservableObject {
             codecLabel: ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444),
             fps: Int(fps.rounded()),
             rttMs: Int(st.rttUs / 1000),
-            mbps: mbps
+            mbps: mbps,
+            videoTcp: st.videoTcp
         )
 
         statsText = ViewerStatsFormatter.format(
@@ -508,11 +542,13 @@ final class SessionViewModel: ObservableObject {
         _ newSettings: UulanConnectionSettings,
         displayId: UInt32? = nil,
         gameModeOverride: Bool? = nil,
+        use: SecondScreenUse? = nil,
         pendingToast: String = "正在应用新设置…",
         doneToast: String? = nil
     ) {
         guard !isClosed, !isReconnecting else { return }
         let prevSettings = settings
+        let prevUse = secondScreen
         let prevGameMode = gameMode
         var effective = newSettings
         if !hevcDecodeSupported() && effective.codec == .hevc {
@@ -535,18 +571,27 @@ final class SessionViewModel: ObservableObject {
             nativeSize: native
         )
         newParams.cursorInVideo = effective.cursorInVideo || targetGameMode
+        if let use = use ?? secondScreen {
+            guard let p = MobileBridge.secondScreenParams(
+                settings: effective, text: use.text, host: session.params.host, port: session.params.port,
+                password: session.params.password, hostOS: info.hostOS,
+                screen: OwnScreen.size(portrait: use.portrait), deviceName: UIDevice.current.name
+            ) else { return }
+            newParams = p
+            secondScreen = use
+        }
         isReconnecting = true
         showToast(pendingToast, duration: 6.0)
-        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
         reconnectCoordinator.reconnect(
             to: newParams,
-            viewport: vp,
-            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            viewport: knownViewport,
+            detachCurrent: { [weak self] in self?.detachCurrentSession(comingBack: true) },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] newInfo in
                 guard let self else { return }
                 self.isReconnecting = false
                 self.onSettingsChanged(effective, self.showStats)
+                if let use = self.secondScreen { self.onSecondScreenChanged(use) }
                 self.showToast(doneToast ?? "已切换到 \(newInfo.width)×\(newInfo.height) @ \(newInfo.fps) fps")
             },
             onRollbackSucceeded: { [weak self] _ in
@@ -554,6 +599,7 @@ final class SessionViewModel: ObservableObject {
                 self.isReconnecting = false
                 self.settings = prevSettings
                 self.gameMode = prevGameMode
+                self.secondScreen = prevUse
                 self.onSettingsChanged(prevSettings, self.showStats)
                 self.showToast("新设置无法生效，已恢复原设置", duration: 4.0)
             },
@@ -562,6 +608,33 @@ final class SessionViewModel: ObservableObject {
                 self?.disconnect(reason: "新设置无法生效且恢复连接失败：\(errMsg)")
             }
         )
+    }
+
+    // MARK: - Second Screen (副屏)
+
+    /// Worked here while input is off: SecondScreenView says so.
+    func handsOff() {
+        handsOffCount &+= 1
+    }
+
+    func setInput(_ on: Bool) {
+        guard var use = secondScreen, use.input != on else { return }
+        use.input = on
+        secondScreen = use
+        session.setInput(on)
+        onSecondScreenChanged(use)
+    }
+
+    /// The host answers with `.secondScreen`, which moves the mark in the panel.
+    func moveSecondScreen(to side: Int) {
+        session.moveSecondScreen(UInt8(clamping: side))
+    }
+
+    func changeSecondScreen(pending: String, done: String, _ change: (inout SecondScreenUse) -> Void) {
+        guard var use = secondScreen else { return }
+        change(&use)
+        guard use != secondScreen else { return }
+        applySettings(settings, use: use, pendingToast: pending, doneToast: done)
     }
 
     func toggleGameMode() {
@@ -580,16 +653,26 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    func toggleViewOnly() {
+        guard !isClosed else { return }
+        if !viewOnly {
+            showKeyboard = false
+            releaseStickyModifiersAndAllKeys()
+        }
+        viewOnly.toggle()
+        showToast(viewOnly ? "仅观看：不会操作对方电脑" : "已恢复操作")
+    }
+
+    /// "显示屏 1（XG27UCGR）"
+    func displayLabel(_ displayId: UInt32) -> String {
+        guard let idx = info.displays.firstIndex(where: { $0.id == displayId }) else { return "显示屏 \(displayId)" }
+        let name = info.displays[idx].name
+        return name.isEmpty ? "显示屏 \(idx + 1)" : "显示屏 \(idx + 1)（\(name)）"
+    }
+
     func switchDisplay(to displayId: UInt32) {
         guard displayId != info.displayId, !isReconnecting else { return }
-        let idx = info.displays.firstIndex(where: { $0.id == displayId })
-        let d = idx.map { info.displays[$0] }
-        let label: String
-        if let d, let idx {
-            label = d.name.isEmpty ? "显示屏 \(idx + 1)" : "显示屏 \(idx + 1) (\(d.name))"
-        } else {
-            label = "显示屏 \(displayId)"
-        }
+        let label = displayLabel(displayId)
         applySettings(
             settings,
             displayId: displayId,
@@ -613,7 +696,7 @@ final class SessionViewModel: ObservableObject {
     func sendShowDesktop() {
         let codes: [UInt16] = info.hostOS == P.osWindows
             ? [UulanScancode.lWin, UulanScancode.d]
-            : [UulanScancode.lWin, UulanScancode.f3]
+            : [UulanScancode.f11] // (⌘F3 is another key on a Mac keyboard than F3: injected it does nothing.)
         sendKeySequence(codes)
     }
 
@@ -625,7 +708,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func sendKeySequence(_ scancodes: [UInt16]) {
-        guard !isClosed, !scancodes.isEmpty else { return }
+        guard !isClosed, !viewOnly, !scancodes.isEmpty else { return }
         releaseStickyModifiersAndAllKeys()
         for sc in scancodes {
             session.key(sc, down: true)
@@ -713,24 +796,27 @@ final class SessionViewModel: ObservableObject {
         showToast("隐私屏图片已更新（开启隐私屏时将在对方电脑显示）")
     }
 
+    /// At most 4K, and in sRGB: a photo is often in Display P3, and a Windows host doesn't look at the
+    /// profile that says so (it came out pale there).
     static func encodePrivacyJPEG(_ data: Data) -> Data? {
         guard let img = UIImage(data: data) else { return nil }
         let maxSide: CGFloat = 3840
         let pxW = img.size.width * img.scale
         let pxH = img.size.height * img.scale
-        let target: UIImage
-        if max(pxW, pxH) > maxSide {
-            let k = maxSide / max(pxW, pxH)
-            let size = CGSize(width: max(1, (pxW * k).rounded()), height: max(1, (pxH * k).rounded()))
-            let fmt = UIGraphicsImageRendererFormat()
-            fmt.scale = 1
-            target = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
-                img.draw(in: CGRect(origin: .zero, size: size))
-            }
-        } else {
-            target = img
+        let k = min(1, maxSide / max(pxW, pxH, 1))
+        let size = CGSize(width: max(1, (pxW * k).rounded()), height: max(1, (pxH * k).rounded()))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        fmt.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: fmt).jpegData(withCompressionQuality: 0.9) { _ in
+            img.draw(in: CGRect(origin: .zero, size: size))
         }
-        return target.jpegData(compressionQuality: 0.9)
+    }
+
+    /// 释放所有按键: for a key or button the host thinks is still down.
+    func releaseAllInput() {
+        releaseStickyModifiersAndAllKeys()
+        showToast("已释放所有按键")
     }
 
     func requestKeyframe() {
@@ -741,7 +827,7 @@ final class SessionViewModel: ObservableObject {
     // MARK: - Keyboard, Combos & Modifiers
 
     func sendCombo(_ combo: UulanRemoteCombo) {
-        guard !isClosed, !combo.scancodes.isEmpty else { return }
+        guard !isClosed, !viewOnly, !combo.scancodes.isEmpty else { return }
         releaseStickyModifiersAndAllKeys()
         for sc in combo.scancodes {
             session.key(sc, down: true)
@@ -753,6 +839,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func toggleStickyModifier(_ scancode: UInt16) {
+        guard !viewOnly else { return }
         if stickyModifiers.contains(scancode) {
             stickyModifiers.remove(scancode)
             session.key(scancode, down: false)
@@ -764,6 +851,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func sendSpecialKey(_ scancode: UInt16) {
+        guard !viewOnly else { return }
         let mapped = swapCmdCtrl ? UulanScancode.swapCmdCtrl(scancode) : scancode
         session.key(mapped, down: true)
         session.key(mapped, down: false)
@@ -789,7 +877,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func sendCommittedText(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard !viewOnly, !text.isEmpty else { return }
         if text.allSatisfy({ MobileBridge.scancode(for: $0) != nil }) {
             for ch in text {
                 sendSoftCharacter(ch)
@@ -896,7 +984,7 @@ final class SessionViewModel: ObservableObject {
             pullRemoteCopiedFiles(quiet: true)
             showToast("正在接收对方复制的\(label)…")
         } else {
-            showToast("对方复制了\(label)（较大），可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+            showToast("对方复制了\(label)（较大），可在「操作 › 更多 › 文件传输」中接收", duration: 4.5)
         }
     }
 

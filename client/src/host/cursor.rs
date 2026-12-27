@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -16,7 +17,7 @@ pub(super) struct Shape {
     pub bgra: Vec<u8>,
 }
 
-/// `scale` holds the f32 bits of stream pixels per desktop pixel. `send(type, payload)`.
+/// `scale` holds the f32 bits of the pointer's pixels per desktop pixel. `send(type, payload)`.
 pub fn run(stop: &AtomicBool, scale: &AtomicU32, send: impl Fn(u8, Vec<u8>)) {
     let mut last_key = (usize::MAX, 0u32);
     let mut last_id = 0u32;
@@ -29,14 +30,15 @@ pub fn run(stop: &AtomicBool, scale: &AtomicU32, send: impl Fn(u8, Vec<u8>)) {
             super::desktop::follow();
             continue;
         }
-        let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        let shown = super::mouse::visible(&ci);
         let s = scale.load(Relaxed);
-        let key = (if showing { ci.hCursor.0 as usize } else { 0 }, s);
+        let key = (shown.map_or(0, |h| h.0 as usize), s);
         if key == last_key {
             continue;
         }
         last_key = key;
-        let shape = if showing { unsafe { render(ci.hCursor, f32::from_bits(s)) } } else { None };
+        let shape = shown.and_then(|h| unsafe { super::mouse::render(h, f32::from_bits(s), 1) });
+        // Nothing to show (an app hid the pointer): a transparent picture.
         let shape = shape.unwrap_or(Shape { w: 8, h: 8, hot: (0, 0), bgra: vec![0; 8 * 8 * 4] });
         // FNV-1a over pixels + geometry, like the Mac host.
         let mut hash: u32 = 2_166_136_261;
@@ -71,9 +73,9 @@ unsafe fn bitmap_size(b: HBITMAP) -> Option<(i32, i32)> {
     (n != 0).then_some((bm.bmWidth, bm.bmHeight))
 }
 
-/// Draws the cursor on black and on white; the difference gives the alpha, which also
-/// handles monochrome and inverting cursors.
-pub(super) unsafe fn render(h: HCURSOR, scale: f32) -> Option<Shape> {
+/// The cursor's picture, `scale` times its size. `stroke`: how wide the lines of an inverting one
+/// (the standard text pointer) must be, see pixels.rs.
+pub(super) unsafe fn render(h: HCURSOR, scale: f32, stroke: u32) -> Option<Shape> {
     let mut ii = ICONINFO::default();
     GetIconInfo(HICON(h.0), &mut ii).ok()?;
     let size = bitmap_size(ii.hbmColor).or_else(|| bitmap_size(ii.hbmMask).map(|(w, h)| (w, h / 2)));
@@ -87,20 +89,46 @@ pub(super) unsafe fn render(h: HCURSOR, scale: f32) -> Option<Shape> {
     if sw <= 0 || sh <= 0 {
         return None;
     }
+    let (sw, sh) = (sw as u32, sh as u32);
     let scale = if scale.is_finite() && scale > 0.05 { scale } else { 1.0 };
-    let tw = ((sw as f32 * scale).round() as u32).clamp(8, 128);
-    let th = ((sh as f32 * scale).round() as u32).clamp(8, 128);
-    let black = draw(h, tw, th, 0x00)?;
-    let white = draw(h, tw, th, 0xFF)?;
-    let n = (tw * th) as usize;
+    let limit = (64.0 * scale).max(128.0) as u32;
+    let tw = ((sw as f32 * scale).round() as u32).clamp(8, limit);
+    let th = ((sh as f32 * scale).round() as u32).clamp(8, limit);
+    let (own, invert) = picture(h, sw, sh)?;
+    let bgra = if invert.contains(&true) {
+        // Not left to GDI: made smaller by it, the text pointer loses its one-pixel lines, all
+        // of them at 3/4 (a 1440p desktop sent as 1080p).
+        crate::pixels::pointer_image(&own, &invert, (sw, sh), (tw, th), stroke)
+    } else if (tw, th) == (sw, sh) {
+        own
+    } else {
+        // Larger than it is: from its file, where that has a larger one.
+        let larger = if tw > sw { CopyImage(HANDLE(h.0), IMAGE_CURSOR, tw as i32, th as i32, LR_COPYFROMRESOURCE).ok() } else { None };
+        let drawn = picture(larger.map_or(h, |l| HCURSOR(l.0)), tw, th);
+        if let Some(l) = larger {
+            let _ = DestroyCursor(HCURSOR(l.0));
+        }
+        drawn?.0
+    };
+    let hot = (
+        (ii.xHotspot as f32 * tw as f32 / sw as f32) as u32,
+        (ii.yHotspot as f32 * th as f32 / sh as f32) as u32,
+    );
+    Some(Shape { w: tw, h: th, hot: (hot.0.min(tw - 1), hot.1.min(th - 1)), bgra })
+}
+
+/// Draws the cursor on black and on white; the difference gives the alpha (straight-alpha BGRA),
+/// and which pixels invert what is under them (left transparent).
+unsafe fn picture(h: HCURSOR, w: u32, hh: u32) -> Option<(Vec<u8>, Vec<bool>)> {
+    let black = draw(h, w, hh, 0x00)?;
+    let white = draw(h, w, hh, 0xFF)?;
+    let n = (w * hh) as usize;
     let mut out = vec![0u8; n * 4];
     let mut invert = vec![false; n];
     for i in 0..n {
         let (b, w) = (&black[i * 4..i * 4 + 4], &white[i * 4..i * 4 + 4]);
         if b[1] > 128 && w[1] < 128 {
-            // Inverting pixel: draw it black (outlined in white below) so it shows everywhere.
             invert[i] = true;
-            out[i * 4 + 3] = 255;
             continue;
         }
         let a = 255 - (w[1] as i32 - b[1] as i32).clamp(0, 255);
@@ -112,31 +140,7 @@ pub(super) unsafe fn render(h: HCURSOR, scale: f32) -> Option<Shape> {
         }
         out[i * 4 + 3] = a as u8;
     }
-    if invert.iter().any(|&v| v) {
-        let (w, hh) = (tw as i32, th as i32);
-        for y in 0..hh {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if out[i * 4 + 3] != 0 {
-                    continue;
-                }
-                let near = (-1..=1).any(|dy| {
-                    (-1..=1).any(|dx| {
-                        let (nx, ny) = (x + dx, y + dy);
-                        nx >= 0 && ny >= 0 && nx < w && ny < hh && invert[(ny * w + nx) as usize]
-                    })
-                });
-                if near {
-                    out[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
-                }
-            }
-        }
-    }
-    let hot = (
-        (ii.xHotspot as f32 * tw as f32 / sw as f32) as u32,
-        (ii.yHotspot as f32 * th as f32 / sh as f32) as u32,
-    );
-    Some(Shape { w: tw, h: th, hot: (hot.0.min(tw - 1), hot.1.min(th - 1)), bgra: out })
+    Some((out, invert))
 }
 
 unsafe fn draw(h: HCURSOR, w: u32, hh: u32, bg: u8) -> Option<Vec<u8>> {
@@ -173,4 +177,22 @@ unsafe fn draw(h: HCURSOR, w: u32, hh: u32, bg: u8) -> Option<Vec<u8>> {
     };
     let _ = DeleteDC(dc);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_pointer_is_seen_at_every_scale() {
+        // A 1440p desktop sent as 1080p, a 4K one as 1080p and 720p; in full detail for a phone.
+        for scale in [1.0, 0.75, 0.5, 1.0 / 3.0, 2.0, 4.0] {
+            for (name, id) in [("text", IDC_IBEAM), ("cross", IDC_CROSS), ("arrow", IDC_ARROW)] {
+                let s = unsafe { render(LoadCursorW(None, id).unwrap(), scale, 1) }.unwrap();
+                let dark = s.bgra.chunks_exact(4).filter(|p| p[3] > 128 && p[1] < 128).count();
+                let light = s.bgra.chunks_exact(4).filter(|p| p[3] > 128 && p[1] > 128).count();
+                assert!(dark > 3 && light > 3, "{name} at {scale}: {dark} dark, {light} light pixels");
+            }
+        }
+    }
 }

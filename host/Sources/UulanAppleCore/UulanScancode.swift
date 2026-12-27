@@ -106,6 +106,8 @@ public enum UulanScancode {
         }
     }
 
+    static let modifiers: [(left: UInt16, right: UInt16)] = [(lCtrl, rCtrl), (lAlt, rAlt), (lWin, rWin)]
+
     public static func isModifier(_ sc: UInt16) -> Bool {
         switch sc {
         case lCtrl, rCtrl, lShift, rShift, lAlt, rAlt, lWin, rWin:
@@ -113,6 +115,30 @@ public enum UulanScancode {
         default:
             return false
         }
+    }
+}
+
+/// 按键映射 (uulan_core::keymap::KeyMap): which modifier of the host each modifier here is.
+public struct UulanKeyMap: Equatable, Sendable {
+    /// For Control, Option and Command, in this order: 0 Ctrl, 1 Alt, 2 Win on the host.
+    private let targets: [Int]
+
+    public static let direct = UulanKeyMap(unchecked: [0, 1, 2])
+
+    private init(unchecked t: [Int]) { targets = t }
+
+    /// nil unless it is one to one.
+    public init?(_ t: [Int]) {
+        guard t.sorted() == [0, 1, 2] else { return nil }
+        targets = t
+    }
+
+    public func map(_ sc: UInt16) -> UInt16 {
+        for (k, m) in UulanScancode.modifiers.enumerated() {
+            if sc == m.left { return UulanScancode.modifiers[targets[k]].left }
+            if sc == m.right { return UulanScancode.modifiers[targets[k]].right }
+        }
+        return sc
     }
 }
 

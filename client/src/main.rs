@@ -32,6 +32,7 @@ use uulan_core::clip_watch;
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution, VideoTransport};
 use session::{SessionCtl, SessionEnd, SessionRequest};
+use uulan_core::second_screen::Side;
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 
@@ -42,18 +43,23 @@ usage: uulan                      open the main window
 
   --port N            control port on the host (default 47800; UDP uses N+1)
   --password PW       host password (default: the one saved by the launcher)
-  --res R             native | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
+  --res R             at most: native (no limit) | 4k | 1944p | 1800p | 2k | 1080p | 720p  (default: launcher setting)
   --width W --height H
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions
+  --codec auto|h264|hevc
+                      with -plain, -regions or -regions-444 after it (hevc-regions): whole
+                      pictures only, region updates (of a Mac host), these in 4:4:4
   --transport auto|udp|tcp
                       video transport (default: auto; audio/mouse stay on UDP)
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
                       virtual one this size
+  --second-screen     be one more monitor of the host (it makes a virtual display) instead of
+                      controlling it; --screen is then this device's screen
+  --side SIDE         with --second-screen --headless: put it right | left | above | below
   --no-audio          don't stream the Mac's sound
   --no-clipboard      don't sync the clipboard
   --cursor-in-video   draw the Mac cursor into the video instead of locally
@@ -66,8 +72,9 @@ usage: uulan                      open the main window
   --seconds N         with --headless: exit after N seconds
   --discover          list uulan hosts on the LAN and exit
 
-       uulan --host --password PW [--port N]
+       uulan --host --password PW [--port N] [--web]
                       share this computer's screen without the main window
+                      (--web: also to browsers, at https://ADDRESS:PORT+3/)
        uulan --install-service | --uninstall-service [--quiet]
                       (Windows, as administrator) the system service that lets the viewer
                       see and use the lock screen, the sign-in screen and UAC prompts
@@ -77,6 +84,7 @@ usage: uulan                      open the main window
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
+       uulan --decode-test FILE.h264 --size WxH
                       decode an HEVC file with Media Foundation and with the built-in
                       D3D11VA decoder, compare the pictures and the decode times
        uulan --selftest [SECONDS]
@@ -92,6 +100,7 @@ struct Cli {
     headless: bool,
     dump: Option<String>,
     seconds: Option<u64>,
+    side: Option<Side>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
@@ -108,6 +117,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut headless = !cfg!(any(windows, target_os = "macos"));
     let mut dump = None;
     let mut seconds = None;
+    let mut second_screen = false;
+    let mut side = None;
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match a.as_str() {
@@ -121,7 +132,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     println!("no uulan hosts found");
                 }
                 for f in found {
-                    println!("{}:{}  {}  (v{})", f.addr, f.port, f.name, f.version);
+                    let id = if f.id.is_empty() { "no device id" } else { f.id.as_str() };
+                    println!("{}:{}  {}  (v{}, {id})", f.addr, f.port, f.name, f.version);
                     for d in f.displays {
                         println!("    display {}  {}×{}{}  {}", d.id, d.width, d.height, if d.main { " main" } else { "" }, d.name);
                     }
@@ -131,7 +143,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = Some(val("--password")?),
             "--res" => {
-                s.resolution = match val("--res")?.to_ascii_lowercase().as_str() {
+                s.max_resolution = match val("--res")?.to_ascii_lowercase().as_str() {
                     "native" | "原生" => Resolution::Native,
                     "4k" | "2160p" | "2160" => Resolution::R2160,
                     "1944p" | "1944" => Resolution::R1944,
@@ -147,17 +159,19 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--fps" => s.fps = val("--fps")?.parse()?,
             "--bitrate" => bitrate = Some(val("--bitrate")?.parse::<u32>()?),
             "--codec" => {
-                s.codec = match val("--codec")?.to_ascii_lowercase().as_str() {
+                let v = val("--codec")?.to_ascii_lowercase();
+                let (codec, rest) = v.split_once('-').unwrap_or((&v, ""));
+                s.codec = match codec {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
-                    // HEVC region updates (a Windows viewer of a Mac host).
-                    "hevc-regions" => {
-                        s.hevc_regions = true;
-                        s.chroma_444 = false;
-                        CodecPref::Hevc
-                    }
-                    c => bail!("unknown codec {c}"),
+                    _ => bail!("unknown codec {v}"),
+                };
+                match rest {
+                    "" => {}
+                    "plain" => s.regions = false,
+                    "regions" | "regions-444" => (s.regions, s.chroma_444) = (true, rest == "regions-444"),
+                    _ => bail!("unknown codec {v}"),
                 }
             }
             "--transport" => {
@@ -178,8 +192,18 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--no-audio" => s.audio = false,
             "--no-clipboard" => s.clipboard = false,
             "--cursor-in-video" => s.cursor_in_video = true,
-            "--no-swap-ctrl-cmd" => s.swap_ctrl_cmd = false,
+            "--no-swap-ctrl-cmd" => s.set_keys(uulan_core::keymap::KeyMap::DIRECT),
             "--fullscreen" => s.fullscreen = true,
+            "--second-screen" => second_screen = true,
+            "--side" => {
+                side = Some(match val("--side")?.as_str() {
+                    "right" => Side::Right,
+                    "left" => Side::Left,
+                    "above" => Side::Above,
+                    "below" => Side::Below,
+                    x => bail!("unknown side {x}"),
+                })
+            }
             "--vsync" => s.vsync = true,
             "--headless" => headless = true,
             "--dump" => dump = Some(val("--dump")?),
@@ -221,15 +245,18 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             password,
             display_id: display.or(saved.map(|h| h.display_id)).unwrap_or(0),
             native: None,
+            host_os: None,
             settings: s,
             hevc_available: hevc_available(),
             size_override,
             bitrate_override: bitrate,
             screen,
+            second_screen: second_screen.then(device_name),
         },
         headless,
         dump,
         seconds,
+        side,
     }))
 }
 
@@ -253,6 +280,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
     #[cfg(target_os = "macos")]
     let selftest = args.first().is_some_and(|a| a == "--selftest");
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|a| a == "--host-probe") {
+        return mac::host_probe();
+    }
     #[cfg(target_os = "macos")]
     mac::init(selftest);
     #[cfg(target_os = "macos")]
@@ -331,6 +362,8 @@ fn main() {
         if !win::instance::claim(&launch_args) {
             return;
         }
+        #[cfg(windows)]
+        uulan_core::files::clean_clip_images();
         let background = !args.is_empty();
         uulan_ui::run(platform(), uulan_ui::Launch { background, on_ready: on_ready(), ..Default::default() });
         return;
@@ -353,6 +386,8 @@ fn main() {
     if !win::instance::claim(&launch_args) {
         return;
     }
+    #[cfg(windows)]
+    uulan_core::files::clean_clip_images();
     uulan_ui::run(platform(), uulan_ui::Launch { connect: Some(cli.req), on_ready: on_ready(), ..Default::default() });
 }
 
@@ -381,6 +416,14 @@ fn on_ready() -> Option<Box<dyn FnOnce(uulan_ui::MsgSender)>> {
     None
 }
 
+/// This computer's name as other devices see it.
+fn device_name() -> String {
+    #[cfg(target_os = "macos")]
+    return mac::device_name();
+    #[cfg(not(target_os = "macos"))]
+    return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+}
+
 /// What the shared UI needs from this platform.
 #[cfg(target_os = "macos")]
 fn platform() -> uulan_ui::Platform {
@@ -395,7 +438,7 @@ fn platform() -> uulan_ui::Platform {
     #[cfg(not(windows))]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = None;
     uulan_ui::Platform {
-        device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+        device_name: device_name(),
         os: if cfg!(windows) { proto::OS_WINDOWS } else { proto::OS_MAC },
         hevc_available: Arc::new(hevc_available),
         run_session: Arc::new(run_session),
@@ -458,20 +501,21 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
 /// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
 #[cfg(target_os = "macos")]
 fn run_host(args: &[String]) -> Result<()> {
-    let (mut port, mut password) = (proto::DEFAULT_PORT, String::new());
+    let (mut port, mut password, mut web) = (proto::DEFAULT_PORT, String::new(), false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
         match a.as_str() {
             "--port" => port = val("--port")?.parse()?,
             "--password" => password = val("--password")?,
+            "--web" => web = true,
             x => bail!("unknown host option {x}\n\n{USAGE}"),
         }
     }
     if password.is_empty() {
         bail!("--host needs --password");
     }
-    mac::run_host_cli(port, &password)
+    mac::run_host_cli(port, &password, web)
 }
 
 #[cfg(windows)]
@@ -483,6 +527,7 @@ fn run_host(args: &[String]) -> Result<()> {
         match a.as_str() {
             "--port" => o.port = val("--port")?.parse()?,
             "--password" => o.password = val("--password")?,
+            "--web" => o.web = true,
             "--max-fps" => o.max_fps = val("--max-fps")?.parse()?,
             "--debug" => std::env::set_var("UULAN_ENC_DEBUG", "1"),
             x => bail!("unknown host option {x}\n\n{USAGE}"),
@@ -508,14 +553,14 @@ fn run_cli(cli: Cli) -> Result<()> {
         let r = &cli.req;
         let mut p = r.params(false);
         // Takes region packets to count (and dump) them; nothing is shown.
-        p.regions = r.settings.hevc_regions && p.hevc;
+        p.regions = r.settings.regions;
         let client = net::connect(&r.addr, r.port, &p)?;
         client.signal_video_ready();
         let i = &client.info;
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            if i.regions { "HEVC regions" } else if i.hevc { "HEVC" } else { "H.264" },
+            net::stream_name(i.hevc, i.chroma_444, i.regions),
             i.width,
             i.height,
             i.fps,
@@ -523,7 +568,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             i.audio,
             i.clipboard
         );
-        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds });
+        if let Some(side) = cli.side {
+            client.input.move_second_screen(side);
+        }
+        // (UULAN_TEST_DROP: break off instead, as a lost network does.)
+        let end = r.second_screen.is_some() && std::env::var_os("UULAN_TEST_DROP").is_none();
+        let again = |resume_privacy| net::connect(&r.addr, r.port, &net::Params { resume_privacy, ..p.clone() });
+        return headless::run(client, &headless::HeadlessOptions { dump: cli.dump, seconds: cli.seconds, second_screen: end }, again);
     }
     let _ = SessionCtl::default();
     bail!("the viewer window opens from the main window; use --headless here");

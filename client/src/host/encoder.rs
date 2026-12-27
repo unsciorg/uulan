@@ -9,6 +9,7 @@
 //! thread only submits a frame when the encoder has asked for one, so it always gets the newest
 //! picture instead of a queue of stale ones.
 
+use super::worker::Worker;
 use crate::net::now_us;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
@@ -74,8 +75,8 @@ struct Inner {
 }
 
 enum Backend {
-    Nvenc(super::nvenc::NvencWorker),
-    Qsv(Box<super::qsv::QsvEncoder>),
+    Nvenc(Worker<super::nvenc::NvencEncoder, ID3D11Texture2D>),
+    Qsv(Worker<super::qsv::QsvEncoder, ID3D11Texture2D>),
     Mft(MftEncoder),
     Soft(SoftEncoder),
 }
@@ -149,6 +150,11 @@ fn old_intel_igpu(vendor: u32, device: u32) -> bool {
             // Lake (0x9B; Tiger Lake is 0x9A and has the fixed-function encoder).
             | 0x19 | 0x1A | 0x5A | 0x31 | 0x3E | 0x59 | 0x87 | 0x9B
         )
+}
+
+/// Whether this GPU had better encode H.264 when the viewer takes either ("automatic").
+pub fn slow_hevc(device: &ID3D11Device, vendor: u32) -> bool {
+    old_intel_igpu(vendor, unsafe { device_id(device) })
 }
 
 /// The PCI device id of the GPU behind `device`.
@@ -380,7 +386,7 @@ impl Encoder {
                     let chroma_444 = nv.chroma_444;
                     let name = nv.name.clone();
                     return Ok(Encoder {
-                        backend: Backend::Nvenc(super::nvenc::NvencWorker::new(nv)?),
+                        backend: Backend::Nvenc(Worker::new(nv, "host-nvenc")?),
                         width: w,
                         height: h,
                         hevc,
@@ -396,42 +402,6 @@ impl Encoder {
         }
         let dev_id = unsafe { device_id(device) };
         let old_igpu = old_intel_igpu(vendor, dev_id);
-        // Intel: the driver's Quick Sync runtime directly, for its low-power mode (Sunshine's way).
-        // The MFT if that fails. An old iGPU only tries H.264 there: its HEVC encoder is the
-        // shader one, and the runtime of those years only had it as a plug-in.
-        if vendor == 0x8086 && !want_444 && super::qsv::enabled() {
-            let codecs: &[bool] = match (want_hevc, old_igpu) {
-                (true, false) => &[true, false],
-                _ => &[false],
-            };
-            match super::qsv::QsvEncoder::new(
-                device,
-                dev_id,
-                old_igpu,
-                w,
-                h,
-                fps,
-                kbps,
-                codecs,
-                next_id.clone(),
-                out.clone(),
-                stats.clone(),
-            ) {
-                Ok(q) => {
-                    let (hevc, name) = (q.hevc, q.name.clone());
-                    return Ok(Encoder {
-                        backend: Backend::Qsv(Box::new(q)),
-                        width: w,
-                        height: h,
-                        hevc,
-                        chroma_444: false,
-                        software: false,
-                        name,
-                    });
-                }
-                Err(e) => super::log(format!("qsv: 不可用，改用 Media Foundation MFT: {e:#}")),
-            }
-        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -440,18 +410,46 @@ impl Encoder {
             manager.ResetDevice(device, token)?;
             let vendor_id = format!("VEN_{vendor:04X}");
             let mut errors = Vec::new();
-            // HEVC (smaller at the same quality) where the GPU encodes it as fast as H.264; on an
-            // old Intel iGPU H.264 first, HEVC only if H.264 can't open (wider than 4096).
-            let h264_first = want_hevc && old_igpu;
-            if h264_first {
-                super::log("encoder: older Intel graphics, H.264 first (its HEVC encoder shares the GPU's shaders)");
-            }
-            let codecs: &[bool] = match (want_hevc, h264_first) {
-                (false, _) => &[false],
-                (true, false) => &[true, false],
-                (true, true) => &[false, true],
-            };
+            // The viewer already chose a codec (including Auto). Try all backends for that
+            // codec before falling back: QSV H.264 must not preempt a working HEVC MFT.
+            let codecs: &[bool] = if want_hevc { &[true, false] } else { &[false] };
             for &hevc in codecs {
+                // Keep shader-assisted HEVC on the MFT for older Intel GPUs to limit 3D load.
+                // Their H.264 path still uses the dedicated low-power QSV encoder.
+                if vendor == 0x8086 && !want_444 && !(old_igpu && hevc) && super::qsv::enabled() {
+                    match super::qsv::QsvEncoder::new(
+                        device,
+                        dev_id,
+                        old_igpu,
+                        w,
+                        h,
+                        fps,
+                        kbps,
+                        &[hevc],
+                        next_id.clone(),
+                        out.clone(),
+                        stats.clone(),
+                    ) {
+                        Ok(q) => {
+                            let hevc = q.hevc;
+                            let name = q.name.clone();
+                            return Ok(Encoder {
+                                backend: Backend::Qsv(Worker::new(q, "host-qsv")?),
+                                width: w,
+                                height: h,
+                                hevc,
+                                chroma_444: false,
+                                software: false,
+                                name,
+                            });
+                        }
+                        Err(e) => {
+                            let error = format!("QSV {}: {e:#}", if hevc { "HEVC" } else { "H.264" });
+                            super::log(format!("{error}，改用 Media Foundation MFT"));
+                            errors.push(error);
+                        }
+                    }
+                }
                 let mut list = enum_hw(if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 });
                 // The encoder of the GPU that owns the capture device first.
                 list.sort_by_key(|a| attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) != vendor_id);
@@ -461,6 +459,10 @@ impl Encoder {
                         Ok(mft) => return Self::start(mft, a, manager, name, w, h, fps, hevc, next_id, out, stats),
                         Err(e) => errors.push(format!("{name}: {e:#}")),
                     }
+                }
+                if hevc {
+                    let why = if errors.is_empty() { "none installed".to_string() } else { errors.join("; ") };
+                    super::log(format!("HEVC encoder unavailable ({why}): trying H.264"));
                 }
             }
             // Better a slow picture than none: the CPU encodes (Capture::convert_cpu feeds it).
@@ -608,7 +610,8 @@ impl Encoder {
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
             Backend::Nvenc(n) => n.wait_ready(d),
-            Backend::Qsv(_) | Backend::Soft(_) => true,
+            Backend::Qsv(q) => q.wait_ready(d),
+            Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -637,8 +640,8 @@ impl Encoder {
 
     pub fn request_keyframe(&self) {
         match &self.backend {
-            Backend::Nvenc(n) => n.request_keyframe(),
-            Backend::Qsv(q) => q.request_keyframe(),
+            Backend::Nvenc(n) => n.enc.request_keyframe(),
+            Backend::Qsv(q) => q.enc.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
         }
@@ -646,8 +649,8 @@ impl Encoder {
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         match &self.backend {
-            Backend::Nvenc(n) => n.set_rate(fps, kbps),
-            Backend::Qsv(q) => q.set_rate(fps, kbps),
+            Backend::Nvenc(n) => n.enc.set_rate(fps, kbps),
+            Backend::Qsv(q) => q.enc.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {

@@ -142,6 +142,8 @@ enum MacDisplayPlacement {
                 d["screen_w"] = sc.width
                 d["screen_h"] = sc.height
                 d["screen_scale"] = max(100, sc.scale)
+                // Beside the camera, where a fullscreen window doesn't go.
+                d["screen_top"] = Int((s.safeAreaInsets.top * CGFloat(sc.scale) / 100).rounded())
             }
             return d
         }
@@ -182,6 +184,18 @@ public func ls_permissions() -> UInt32 {
     (HostPermissions.screenRecording ? 1 : 0) | (HostPermissions.accessibility ? 2 : 0)
 }
 
+/// `uulan --host`: the main thread waits here until the process ends. In an NSApplication, like the
+/// app's: without one, changes of the displays don't reach this process (macOS 27: it goes on seeing
+/// the arrangement it knew, and the privacy screen's windows don't follow).
+@_cdecl("ls_run_main_loop")
+public func ls_run_main_loop() {
+    // (Over SSH with nobody signed in there is no window server, which AppKit insists on.)
+    guard CGSessionCopyCurrentDictionary() != nil else { return CFRunLoopRun() }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.run()
+}
+
 @_cdecl("ls_request_permissions")
 public func ls_request_permissions() { onMain { HostPermissions.request() } }
 
@@ -191,44 +205,54 @@ public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermission
 
 // MARK: 开机启动
 
-/// The login agent in Contents/Library/LaunchAgents (tools/package-mac.sh): `uulan --background`.
-private var loginAgent: SMAppService { SMAppService.agent(plistName: "io.github.jizizr.uulan.login.plist") }
+/// The app itself as a login item. Not a launch agent (v1.0.0): registering one starts a second
+/// uulan on the spot, and turning it off kills the uulan it started at login.
+private var loginItem: SMAppService { .mainApp }
 
 /// 开机启动: 1 on, 0 off, 2 turned off in System Settings (needs the user there), -1 not offered
-/// (not an app bundle with the agent).
+/// (not an app bundle).
 @_cdecl("ls_autostart")
 public func ls_autostart() -> Int32 {
-    switch loginAgent.status {
+    guard Bundle.main.bundlePath.hasSuffix(".app") else { return -1 }
+    switch loginItem.status {
     case .enabled: return 1
-    case .notRegistered: return 0
     case .requiresApproval: return 2
-    case .notFound: return -1
-    @unknown default: return -1
+    // notFound: never turned on on this Mac.
+    case .notRegistered, .notFound: return 0
+    @unknown default: return 0
     }
 }
 
 /// Turns 开机启动 on or off. NULL when done, else what to tell the user (free with ls_free).
 @_cdecl("ls_set_autostart")
 public func ls_set_autostart(_ on: Bool) -> UnsafeMutablePointer<CChar>? {
-    let agent = loginAgent
-    let approve = "请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效"
+    let item = loginItem
+    let registered = item.status == .enabled || item.status == .requiresApproval
     do {
         if on {
-            if agent.status != .enabled { try agent.register() }
-        } else if agent.status != .notRegistered {
-            try agent.unregister()
+            if item.status != .enabled { try item.register() }
+        } else if registered {
+            try item.unregister()
         }
     } catch {
-        if !(on && agent.status == .requiresApproval) {
+        if !(on && item.status == .requiresApproval) {
             log("autostart: \(on ? "register" : "unregister") failed: \(error)")
             return cString("开机启动没有改成：\(error.localizedDescription)")
         }
     }
-    if on && agent.status == .requiresApproval {
+    if on && item.status == .requiresApproval {
         SMAppService.openSystemSettingsLoginItems()
-        return cString(approve)
+        return cString("请在「系统设置 › 通用 › 登录项与扩展」里打开 uulan，开机启动才会生效")
     }
     return nil
+}
+
+/// Whether macOS started the app as a login item: the Apple event that opened it says so. Only
+/// while the app finishes launching, on the main thread.
+@_cdecl("ls_started_at_login")
+public func ls_started_at_login() -> Bool {
+    guard let e = NSAppleEventManager.shared().currentAppleEvent, e.eventID == AEEventID(kAEOpenApplication) else { return false }
+    return e.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
 }
 
 // MARK: viewer
@@ -253,13 +277,10 @@ private final class ViewerSlot {
     }
 
     /// The last event for this handle; ctx may be freed once it returns.
-    func finish(_ error: String?, swap: Bool?, stats: Bool?, edgePos: CGFloat? = nil, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
+    func finish(_ error: String?, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
         guard !finished else { return }
         finished = true
         var o: [String: Any] = ["event": "closed", "error": error ?? NSNull()]
-        if let swap { o["swap_ctrl_cmd"] = swap }
-        if let stats { o["show_stats"] = stats }
-        if let edgePos { o["edge_pos"] = Double(edgePos) }
         if let fullscreen { o["fullscreen"] = fullscreen }
         if let windowPlace { o["window_place"] = windowPlace }
         emit(cb, ctx, o)
@@ -270,33 +291,11 @@ private var viewerSlots: [UInt64: ViewerSlot] = [:]   // main thread only
 private var nextViewer: UInt64 = 1
 private let viewerIdLock = NSLock()
 
-private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
-    guard let host = obj["host"] as? String, let password = obj["password"] as? String else { return nil }
-    func int(_ k: String, _ d: Int) -> Int { (obj[k] as? NSNumber)?.intValue ?? d }
-    func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
-    var p = ViewerParams(host: host, port: UInt16(clamping: int("port", 47800)), password: password)
-    p.width = int("width", 0)
-    p.height = int("height", 0)
-    p.fps = int("fps", 60)
-    p.kbps = int("kbps", 50_000)
-    p.hevc = bool("hevc", false)
-    p.audio = bool("audio", true)
-    p.clipboard = bool("clipboard", true)
-    p.chroma444 = bool("chroma_444", false)
-    p.videoTransport = obj["video_transport"] as? String ?? "Auto"
-    p.displayId = UInt32(clamping: int("display_id", 0))
-    p.cursorInVideo = bool("cursor_in_video", false)
-    let sw = int("screen_w", 0), sh = int("screen_h", 0)
-    if sw > 0 && sh > 0 {
-        p.screen = (sw, sh, max(100, int("screen_scale", 100)))
-    }
-    return p
-}
-
 private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any] {
     [
         "event": event,
         "host_name": i.hostName,
+        "host_id": i.hostId,
         "host_os": Int(i.hostOS),
         "caps": Int(i.caps),
         "display_id": Int(i.displayId),
@@ -309,6 +308,7 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "chroma_444": i.chroma444,
         "video_transport": i.videoTransport,
         "video_tcp": i.videoTcp,
+        "regions": i.regions,
         "token": Int(i.token),
         "peer_ip": i.peerIP,
         "file_clip_bidir": i.fileClipBidir,
@@ -319,12 +319,19 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
 private func resolveViewer(_ id: UInt64) -> ViewerController? {
     if id != 0 { return viewerSlots[id]?.controller }
     let all = viewerSlots.values.compactMap { $0.controller }
-    return all.first { $0.window.isKeyWindow } ?? all.first { $0.window.isMainWindow } ?? all.first
+    if let v = all.first(where: { $0.window.isKeyWindow }) ?? all.first(where: { $0.window.isMainWindow }) {
+        return v
+    }
+    if let w = NSApp.orderedWindows.first(where: { win in all.contains { $0.window === win } }) {
+        return all.first { $0.window === w }
+    }
+    return all.first
 }
 
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
-/// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
-/// show_stats, fullscreen, show_toolbar, edge_pos. Events: connected, reconnected,
+/// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, keys,
+/// show_stats, fullscreen, show_toolbar, edge_side, edge_pos; for a second screen (副屏) also
+/// second_screen (this device's name) and screen_input. Events: second_screen, connected, reconnected,
 /// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
 /// host_copied, then exactly one closed. Any thread.
 @_cdecl("ls_viewer_open")
@@ -337,16 +344,17 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     let text = String(cString: json)
     let slot = ViewerSlot(cb: cb, ctx: ctx)
     guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-          let p = parseViewerParams(obj)
+          let p = ViewerParams(json: obj)
     else {
-        slot.finish("参数错误", swap: nil, stats: nil)
+        slot.finish("参数错误")
         return id
     }
     func bool(_ k: String, _ d: Bool) -> Bool { (obj[k] as? NSNumber)?.boolValue ?? d }
-    let swap = bool("swap_ctrl_cmd", true)
+    let keys = (obj["keys"] as? [NSNumber]).flatMap { UulanKeyMap($0.map(\.intValue)) } ?? .direct
     let stats = bool("show_stats", false)
     let fullscreen = bool("fullscreen", false)
     let showToolbar = bool("show_toolbar", true)
+    let edge = (obj["edge_side"] as? String).flatMap(ViewerEdge.init(rawValue:)) ?? .top
     let edgePos = CGFloat((obj["edge_pos"] as? NSNumber)?.doubleValue ?? 0.5)
     let placeObj = obj["window_place"] as? [String: Any]
 
@@ -359,7 +367,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             log("viewer: connect \(p.host):\(p.port) failed: \(error)")
             onMain {
                 viewerSlots[id] = nil
-                slot.finish("\(error)", swap: nil, stats: nil)
+                slot.finish("\(error)")
             }
             return
         }
@@ -367,24 +375,25 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             if slot.cancelled {
                 session.close()
                 viewerSlots[id] = nil
-                slot.finish(nil, swap: nil, stats: nil)
+                slot.finish(nil)
                 return
             }
             let i = session.info
-            let c = ViewerController(session: session, swapPref: swap, showStats: stats, fullscreen: fullscreen,
-                                     showToolbar: showToolbar, edgePos: edgePos,
-                                     placement: MacDisplayPlacement.parsePlacement(placeObj))
+            let c = ViewerController(session: session, keys: keys, showStats: stats, fullscreen: fullscreen,
+                                     showToolbar: showToolbar, edge: edge, edgePos: edgePos,
+                                     placement: MacDisplayPlacement.parsePlacement(placeObj),
+                                     screenInput: bool("screen_input", false))
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
             c.viewerId = id
             c.onCommand = { cmdId in
                 slot.emitEvent(["event": "cmd", "id": Int(cmdId)])
             }
-            c.onEdgePos = { pos in
-                slot.emitEvent(["event": "edge_pos", "pos": Double(pos)])
+            c.onEdgePos = { edge, pos in
+                slot.emitEvent(["event": "edge_pos", "side": edge.rawValue, "pos": Double(pos)])
             }
-            c.onWindowState = { fs, game in
-                slot.emitEvent(["event": "window_state", "fullscreen": fs, "game": game])
+            c.onWindowState = { fs, next, game in
+                slot.emitEvent(["event": "window_state", "fullscreen": fs, "next_fullscreen": next, "game": game])
             }
             c.onReconnected = { newInfo in
                 slot.emitEvent(infoEventPayload("reconnected", newInfo))
@@ -398,6 +407,9 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onChromaChanged = { enabled in
                 slot.emitEvent(["event": "chroma", "chroma_444": enabled])
+            }
+            c.onSecondScreen = { side in
+                slot.emitEvent(["event": "second_screen", "side": Int(side)])
             }
             c.onPrivacy = { state, note in
                 slot.emitEvent(["event": "privacy", "state": Int(state), "note": note])
@@ -425,10 +437,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onClosed = { [weak c] reason in
                 viewerSlots[id] = nil
-                // The swap only applies to Windows hosts: don't let a Mac session overwrite it.
-                let windowsHost = (c?.session.info.hostOS ?? i.hostOS) == P.osWindows
-                slot.finish(reason, swap: windowsHost ? c?.swapCmdCtrl : nil, stats: c?.showStats,
-                            edgePos: c?.edgePos, fullscreen: c?.isFullscreen, windowPlace: c?.closedWindowPlace)
+                slot.finish(reason, fullscreen: c?.prefersFullscreen, windowPlace: c?.closedWindowPlace)
                 slot.controller = nil
             }
             slot.emitEvent(infoEventPayload("connected", i))
@@ -454,7 +463,7 @@ public func ls_viewer_reconnect(_ id: UInt64, _ params_json: UnsafePointer<CChar
     onMain {
         guard let v = resolveViewer(id),
               let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-              let p = parseViewerParams(obj)
+              let p = ViewerParams(json: obj)
         else { return }
         v.reconnect(to: p)
     }
@@ -498,7 +507,7 @@ public func ls_viewer_withdraw_files(_ id: UInt64) {
     }
 }
 
-/// Sends a JSON array of Set-1 scancodes (press in order, release in reverse), bypassing swapCmdCtrl.
+/// Sends a JSON array of Set-1 scancodes (press in order, release in reverse), bypassing the key map.
 @_cdecl("ls_viewer_send_combo")
 public func ls_viewer_send_combo(_ id: UInt64, _ scancodes_json: UnsafePointer<CChar>) {
     let text = String(cString: scancodes_json)
@@ -517,6 +526,14 @@ public func ls_viewer_close(_ id: UInt64) {
         guard let slot = viewerSlots[id] else { return }
         if let c = slot.controller { c.close() } else { slot.cancelled = true }
     }
+}
+
+/// The viewer window the app menu's 远程 commands act on: the key one, else the main one, else
+/// the frontmost (0: none open). Any thread.
+@_cdecl("ls_viewer_active")
+public func ls_viewer_active() -> UInt64 {
+    let read = { resolveViewer(0)?.viewerId ?? 0 }
+    return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
 }
 
 /// Sends a viewer command for the given id, or for the frontmost viewer when id is 0.
@@ -539,9 +556,6 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "stats_on": v.showStats = true
         case "stats_off": v.showStats = false
         case "stats": v.showStats.toggle()
-        case "swap_on": v.swapCmdCtrl = true
-        case "swap_off": v.swapCmdCtrl = false
-        case "swap": v.swapCmdCtrl.toggle()
         case "toolbar_on": v.showToolbar = true
         case "toolbar_off": v.showToolbar = false
         case "toolbar": v.showToolbar.toggle()
@@ -551,6 +565,10 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case _ where c.hasPrefix("super_screen "): // "super_screen 3440 1440 100"
             let n = c.split(separator: " ").dropFirst().compactMap { UInt16($0) }
             if n.count == 3 { v.session.superScreen(n[0], n[1], scale: n[2]) }
+        case "input_on": v.setScreenInput(true)
+        case "input_off": v.setScreenInput(false)
+        case _ where c.hasPrefix("place "): // "place 1" (second_screen::Side::code)
+            if let side = UInt8(c.dropFirst(6)) { v.moveSecondScreen(side) }
         case "sync_privacy_image": v.session.syncPrivacyImage()
         case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()
@@ -559,14 +577,4 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         default: log("viewer: unknown command \(c)")
         }
     }
-}
-
-/// {"swap_ctrl_cmd":bool,"show_stats":bool} of the frontmost viewer, or "null" when none.
-@_cdecl("ls_viewer_state")
-public func ls_viewer_state() -> UnsafeMutablePointer<CChar>? {
-    let read = { () -> String in
-        guard let v = resolveViewer(0) else { return "null" }
-        return "{\"swap_ctrl_cmd\":\(v.swapCmdCtrl),\"show_stats\":\(v.showStats)}"
-    }
-    return cString(Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read))
 }

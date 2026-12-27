@@ -48,7 +48,10 @@ jobs:
           xcodebuild -version
           swift --version
 
+      # x86_64: the app for Intel Macs, built here too. wasm32: the web viewer (crates/web/build.rs).
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-xcode27.2
@@ -98,12 +101,15 @@ jobs:
       - name: Package
         run: |
           tools/package-mac.sh
-          codesign -d -r- dist/uulan.app
+          tools/package-mac.sh --intel
+          codesign -d -r- dist/uulan.app dist/intel/uulan.app
 
       # The installer package (install and update: quits the running app, preserves TCC grants
       # across matching signatures, starts it again).
       - name: Installer package
-        run: tools/package-mac-pkg.sh uulan-macos-arm64.pkg
+        run: |
+          tools/package-mac-pkg.sh uulan-macos-arm64.pkg
+          tools/package-mac-pkg.sh --intel uulan-macos-x64.pkg
 
       - uses: actions/upload-artifact@v4
         with:
@@ -111,12 +117,38 @@ jobs:
           path: uulan-macos-arm64.pkg
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-macos-x64
+          path: uulan-macos-x64.pkg
+          if-no-files-found: error
+
+  # The Intel app on an Intel Mac, the only one there is to try it on: it installs and starts. Nothing
+  # waits for this job: GitHub drops these machines in the autumn of 2027.
+  macos-intel:
+    name: macOS app on an Intel Mac
+    needs: macos
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uulan-macos-x64
+
+      - name: Install and start
+        run: |
+          sudo installer -pkg uulan-macos-x64.pkg -target /
+          /Applications/uulan.app/Contents/MacOS/uulan --help
+          /Applications/uulan.app/Contents/MacOS/uulan --host-probe
+
   windows:
     name: Windows exe + setup + tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
@@ -179,7 +211,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          files="uulan-macos-arm64.pkg uulan-windows-x64-setup.exe"
+          files="uulan-macos-arm64.pkg uulan-macos-x64.pkg uulan-windows-x64-setup.exe"
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --latest --notes-file ../notes.md $files SHA256SUMS
@@ -204,7 +236,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mv assets/uulan-macos-arm64.pkg assets/uulan-macos-arm64-nightly.pkg
+          mv assets/uulan-macos-x64.pkg assets/uulan-macos-x64-nightly.pkg
           mv assets/uulan-windows-x64-setup.exe assets/uulan-windows-x64-nightly-setup.exe
           bash tools/publish-nightly.sh desktop \
             assets/uulan-macos-arm64-nightly.pkg \
+            assets/uulan-macos-x64-nightly.pkg \
             assets/uulan-windows-x64-nightly-setup.exe

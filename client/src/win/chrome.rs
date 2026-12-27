@@ -1,18 +1,15 @@
 //! Window chrome, drawn by us:
 //! - window mode: a title bar that carries the toolbar and the min / max / close buttons, so
 //!   nothing covers the video;
-//! - fullscreen: a small floating button at the top of the screen (draggable along it) that
-//!   opens the session menu, which ends with 退出全屏 and 断开连接;
 //! - a click-through toast for short notices.
+//! (Fullscreen has the floating button and the statistics panel: overlay.rs.)
 
 use super::*;
 
 pub(super) const TITLE_H: f32 = 34.0;
 const CAP_W: f32 = 46.0;
-/// The fullscreen floating button (logical px): size, distance from the top edge, corner radius.
-const FAB: f32 = 34.0;
-const FAB_TOP: f32 = 6.0;
-const FAB_RADIUS: f32 = 10.0;
+/// 控制中心 (Equalizer), in the title bar and on the fullscreen floating button.
+pub(super) const GLYPH_CENTER: u16 = 0xE9E9;
 
 pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -21,24 +18,24 @@ const CLOSE_HOVER: COLORREF = rgb(196, 43, 28);
 const CLOSE_PRESS: COLORREF = rgb(150, 30, 20);
 const WHITE: COLORREF = rgb(255, 255, 255);
 
-/// Colors of the title bar (light or dark, after the app's appearance) and of the fullscreen
-/// floating button (always dark: it sits on the video).
+/// Colors of the title bar (light or dark, after the app's appearance) and of what lies on the
+/// video (always dark).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Pal {
-    bg: COLORREF,
-    hover: COLORREF,
-    press: COLORREF,
+    pub(super) bg: COLORREF,
+    pub(super) hover: COLORREF,
+    pub(super) press: COLORREF,
     /// A toggle that is on.
-    active: COLORREF,
-    text: COLORREF,
-    dim: COLORREF,
-    accent: COLORREF,
+    pub(super) active: COLORREF,
+    pub(super) text: COLORREF,
+    pub(super) dim: COLORREF,
+    pub(super) accent: COLORREF,
     /// The current display's tab.
-    tab: COLORREF,
-    tab_border: COLORREF,
+    pub(super) tab: COLORREF,
+    pub(super) tab_border: COLORREF,
 }
 
-const DARK: Pal = Pal {
+pub(super) const DARK: Pal = Pal {
     bg: rgb(32, 32, 32),
     hover: rgb(55, 55, 55),
     press: rgb(68, 68, 68),
@@ -187,23 +184,20 @@ fn glyph_font(px: f32, quality: FONT_QUALITY) -> HFONT {
 fn menu_glyph(i: Icon) -> u16 {
     match i {
         Icon::Display => 0xE7F4,        // TVMonitor
-        Icon::Resolution => 0xE799,     // AspectRatio
-        Icon::Fps => 0xE916,            // Stopwatch
+        Icon::NextDisplay => 0xE8AB,    // Switch
         Icon::Quality => 0xE8B9,        // Photo
-        Icon::Codec => 0xE714,          // Video
         Icon::Audio => 0xE767,          // Volume
-        Icon::Clipboard => 0xE77F,      // Paste
-        Icon::Privacy => 0xED1A,        // Hide
-        Icon::DisplayOff => 0xE708,     // QuietHours (moon)
-        Icon::PrivacyImage => 0xE91B,   // Photo2
-        Icon::Game => 0xE7FC,           // Game
-        Icon::Files => 0xE8B7,          // Folder
-        Icon::Keys => 0xE765,           // KeyboardClassic
+        Icon::Security => 0xEA18,       // Shield
+        Icon::Devices => 0xE765,        // KeyboardClassic
+        Icon::Tools => 0xE90F,          // Repair
         Icon::More => 0xE712,           // More
         Icon::Fullscreen => 0xE740,     // FullScreen
         Icon::ExitFullscreen => 0xE73F, // BackToWindow
         Icon::Minimize => 0xE921,       // ChromeMinimize
         Icon::Disconnect => 0xE7E8,     // PowerButton
+        Icon::Place => 0xE7C2,          // Move
+        Icon::Input => 0xE962,          // Mouse
+        Icon::TextSize => 0xE8E9,       // FontSize
     }
 }
 
@@ -248,6 +242,12 @@ fn set_menu_theme(dark: bool) {
 /// A menu icon: the glyph as a 32-bit premultiplied-alpha bitmap (menus draw those with alpha).
 /// None when GDI failed.
 pub(super) fn menu_icon(i: Icon, px: i32, color: COLORREF) -> Option<HBITMAP> {
+    // 断开连接 in red, a lighter one on the dark menu.
+    let color = match i {
+        Icon::Disconnect if color == DARK.text => rgb(255, 99, 89),
+        Icon::Disconnect => CLOSE_HOVER,
+        _ => color,
+    };
     let key = (menu_glyph(i), px, color.0);
     if let Some(b) = MENU_ICONS.with(|c| c.borrow().get(&key).copied()) {
         return Some(b);
@@ -435,15 +435,18 @@ impl Ui {
                 .into_iter()
                 .map(|t| {
                     let glyph = match t.tool {
-                        Tool::Quality => 0xE7F4,
-                        Tool::Keys => 0xE765,
-                        Tool::Files => 0xE8B7,
-                        Tool::Audio => if t.active { 0xE767 } else { 0xE74F },
-                        Tool::Stats => 0xE9D9,
-                        Tool::Fullscreen => if t.active { 0xE73F } else { 0xE740 },
-                        Tool::More => 0xE712,
+                        // (As in 控制中心.)
+                        Tool::Quality => menu_glyph(Icon::Quality),
+                        Tool::Security => menu_glyph(Icon::Security),
+                        Tool::Devices => menu_glyph(Icon::Devices),
+                        Tool::Tools => menu_glyph(Icon::Tools),
+                        Tool::Audio => if t.active { menu_glyph(Icon::Audio) } else { 0xE74F }, // Mute
+                        Tool::Fullscreen => menu_glyph(if t.active { Icon::ExitFullscreen } else { Icon::Fullscreen }),
+                        Tool::Center => GLYPH_CENTER,
+                        Tool::Place => menu_glyph(Icon::Place),
                     };
-                    let active = t.tool == Tool::Stats && t.active;
+                    // Something of this category is on; 声音 and 全屏 say it with their icon.
+                    let active = t.active && t.tool.menu().is_some();
                     Item { btn: Btn::Tool(t.tool), glyph, label: t.label, active }
                 })
                 .collect()
@@ -731,190 +734,6 @@ impl Ui {
         }
     }
 
-    // ---- fullscreen floating button -------------------------------------------------
-
-    fn monitor_rect(&self) -> RECT {
-        unsafe {
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            mi.rcMonitor
-        }
-    }
-
-    /// The floating button, left to right: the stats text (when shown), the menu icon; and its
-    /// size. All of it opens the menu.
-    fn fab_layout(&self) -> (Option<RECT>, RECT, (i32, i32)) {
-        let s = self.scale();
-        let h = (FAB * s) as i32;
-        let mut x = 0;
-        let mut stats = None;
-        let short = self.stats_short.borrow();
-        if self.req.borrow().settings.show_stats && !short.is_empty() {
-            let l = (12.0 * s) as i32;
-            let w = self.text_width(&short);
-            stats = Some(RECT { left: l, top: 0, right: l + w, bottom: h });
-            x = l + w + (2.0 * s) as i32;
-        }
-        let icon = RECT { left: x, top: 0, right: x + h, bottom: h };
-        (stats, icon, (icon.right, h))
-    }
-
-    fn fab_y(&self) -> i32 {
-        self.monitor_rect().top + (FAB_TOP * self.scale()) as i32
-    }
-
-    pub(super) fn update_edge(&self) {
-        unsafe {
-            let show = self.fullscreen()
-                && self.req.borrow().settings.show_toolbar
-                && !self.game.get()
-                && IsWindowVisible(self.hwnd).as_bool()
-                && !IsIconic(self.hwnd).as_bool();
-            if !show {
-                let _ = ShowWindow(self.edge, SW_HIDE);
-                return;
-            }
-            let mon = self.monitor_rect();
-            let (_, _, (w, h)) = self.fab_layout();
-            let pos = self.req.borrow().settings.edge_pos.clamp(0.0, 1.0);
-            let mw = mon.right - mon.left;
-            let x = (mon.left + (pos * mw as f32) as i32 - w / 2).clamp(mon.left, (mon.right - w).max(mon.left));
-            // Coming up: on top of the session window (its owner), which may have been raised
-            // over it in the meantime.
-            let z = if IsWindowVisible(self.edge).as_bool() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
-            let _ = SetWindowPos(self.edge, HWND_TOP, x, self.fab_y(), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | z);
-            if self.edge_shape.get() != (w, h) {
-                self.edge_shape.set((w, h));
-                let r = (FAB_RADIUS * self.scale()) as i32;
-                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-                SetWindowRgn(self.edge, rgn, true);
-            }
-            let _ = InvalidateRect(self.edge, None, false);
-        }
-    }
-
-    pub(super) fn paint_edge(&self) {
-        unsafe {
-            paint_buffered(self.edge, None, |hdc, rc| {
-                let pal = &DARK;
-                let s = self.scale();
-                let menu = self.edge_menu.get();
-                let bg = if self.edge_press.get() {
-                    pal.press
-                } else if self.edge_hover.get() || menu {
-                    pal.hover
-                } else {
-                    pal.bg
-                };
-                fill(hdc, &rc, bg);
-                let border = if menu { pal.accent } else { rgb(88, 88, 88) };
-                round_frame(hdc, &rc, (FAB_RADIUS * s) as i32, bg, border);
-                let (stats, icon, _) = self.fab_layout();
-                let old = SelectObject(hdc, self.font.get());
-                if let Some(r) = stats {
-                    text(hdc, &self.stats_short.borrow(), &r, pal.text, DT_LEFT);
-                }
-                SelectObject(hdc, self.glyph_font.get());
-                text(hdc, &String::from_utf16_lossy(&[0xE700]), &icon, if menu { pal.accent } else { pal.text }, DT_CENTER);
-                SelectObject(hdc, old);
-            });
-        }
-    }
-
-    /// Opens the menu under the floating button (to its left half of the screen: left-aligned,
-    /// right half: right-aligned), lit while the menu is open.
-    pub(super) fn open_edge_menu(&self) {
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.edge, &mut r);
-        }
-        let mon = self.monitor_rect();
-        let right = (r.left + r.right) / 2 > (mon.left + mon.right) / 2;
-        self.edge_menu.set(true);
-        self.edge_hover.set(false);
-        unsafe {
-            let _ = InvalidateRect(self.edge, None, false);
-            let _ = UpdateWindow(self.edge);
-        }
-        let gap = (4.0 * self.scale()) as i32;
-        let pt = POINT { x: if right { r.right } else { r.left }, y: r.bottom + gap };
-        self.popup_menu_aligned(MenuKind::Full, pt, right);
-        if ui_alive() {
-            self.edge_menu.set(false);
-            unsafe {
-                let _ = InvalidateRect(self.edge, None, false);
-            }
-        }
-    }
-
-    pub(super) fn edge_mouse(&self, msg: u32, x: i32, y: i32) {
-        unsafe {
-            match msg {
-                WM_MOUSEMOVE => {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: self.edge,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                    // Dragged sideways: moves along the top edge (the position is remembered).
-                    if let Some((sx, wx, dragging)) = self.edge_drag.get() {
-                        let mut p = POINT::default();
-                        let _ = GetCursorPos(&mut p);
-                        let dx = p.x - sx;
-                        if dragging || dx.abs() > (4.0 * self.scale()) as i32 {
-                            self.edge_drag.set(Some((sx, wx, true)));
-                            if self.edge_press.replace(false) {
-                                let _ = InvalidateRect(self.edge, None, false);
-                            }
-                            let mon = self.monitor_rect();
-                            let mut rc = RECT::default();
-                            let _ = GetWindowRect(self.edge, &mut rc);
-                            let w = rc.right - rc.left;
-                            let nx = (wx + dx).clamp(mon.left, (mon.right - w).max(mon.left));
-                            let _ = SetWindowPos(self.edge, None, nx, self.fab_y(), 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
-                            let center = nx + w / 2 - mon.left;
-                            self.req.borrow_mut().settings.edge_pos = center as f32 / (mon.right - mon.left).max(1) as f32;
-                            return;
-                        }
-                    }
-                    if !self.edge_hover.replace(true) {
-                        let _ = InvalidateRect(self.edge, None, false);
-                    }
-                }
-                WM_LBUTTONDOWN => {
-                    SetCapture(self.edge);
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&mut p);
-                    let mut rc = RECT::default();
-                    let _ = GetWindowRect(self.edge, &mut rc);
-                    self.edge_drag.set(Some((p.x, rc.left, false)));
-                    self.edge_press.set(true);
-                    let _ = InvalidateRect(self.edge, None, false);
-                }
-                WM_LBUTTONUP => {
-                    let _ = ReleaseCapture();
-                    let drag = self.edge_drag.take();
-                    let pressed = self.edge_press.replace(false);
-                    let _ = InvalidateRect(self.edge, None, false);
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(self.edge, &mut rc);
-                    if pressed && !drag.is_some_and(|d| d.2) && inside(&rc, x, y) {
-                        self.open_edge_menu();
-                    }
-                }
-                WM_MOUSELEAVE => {
-                    if self.edge_hover.replace(false) {
-                        let _ = InvalidateRect(self.edge, None, false);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     // ---- toast ------------------------------------------------------------------------
 
     pub(super) fn update_toast(&self) {
@@ -932,7 +751,7 @@ impl Ui {
             let mut vr = RECT::default();
             let _ = GetWindowRect(self.video_wnd, &mut vr);
             let x = vr.left + ((vr.right - vr.left) - bw) / 2;
-            let top_gap = if self.fullscreen() { FAB_TOP + FAB + 10.0 } else { 12.0 };
+            let top_gap = if self.fullscreen() { uulan_core::overlay::FAB_SIZE + 2.0 } else { 12.0 };
             let y = vr.top + (top_gap * s) as i32;
             let z = if IsWindowVisible(self.bar).as_bool() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
             let _ = SetWindowPos(self.bar, HWND_TOP, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW | z);
@@ -959,6 +778,6 @@ impl Ui {
 }
 
 /// The window may be gone after an action (disconnect destroys it).
-fn ui_alive() -> bool {
+pub(super) fn ui_alive() -> bool {
     ui().is_some_and(|u| unsafe { IsWindow(u.hwnd).as_bool() })
 }

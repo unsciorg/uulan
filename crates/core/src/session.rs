@@ -14,6 +14,8 @@ pub struct SessionRequest {
     pub display_id: u32,
     /// Native pixel size of the chosen display if known (discovery), for the bitrate estimate.
     pub native: Option<(u32, u32)>,
+    /// The host's OS_MAC / OS_WINDOWS if known (discovery): region updates only come from a Mac.
+    pub host_os: Option<u8>,
     pub settings: Settings,
     pub hevc_available: bool,
     /// Command-line overrides; cleared as soon as the user picks a preset in the session menu.
@@ -21,6 +23,9 @@ pub struct SessionRequest {
     pub bitrate_override: Option<u32>,
     /// The screen the session window opens on (net::Params::screen), filled in by the platform.
     pub screen: Option<(u16, u16, u16)>,
+    /// Be the host's second screen (`second_screen`), under this device's name, instead of
+    /// controlling it.
+    pub second_screen: Option<String>,
 }
 
 /// T_SECURE_DESKTOP: what the viewer shows while the host can't capture its lock screen.
@@ -119,23 +124,34 @@ pub struct Privacy {
     /// Falling back from 熄屏 to 隐私屏 for an older host (so the note lands on PRIVACY_ON and
     /// isn't overwritten 2 ms later).
     fallback: bool,
-    /// 超级屏: the size (width, height, scale %) asked for the virtual monitor a Windows host shows
-    /// while its displays are dark. None (plain 熄屏): this viewer's screen.
+    /// 超级屏: the size (width, height, scale %) asked for the virtual monitor the host's windows
+    /// gather on while its displays are dark (OWN_SCREEN: this viewer's). None: plain 熄屏.
     pub screen: Option<Screen>,
 }
 
 /// A virtual monitor: pixels, scale in percent.
 pub type Screen = (u16, u16, u16);
 
-/// The sizes 超级屏 offers. None: this viewer's screen, its pixels and its scale (a Retina Mac
-/// gets a Windows desktop as sharp as its own).
-pub const SUPER_SCREENS: [(&str, Option<Screen>); 5] = [
-    ("和本机屏幕一样（分辨率、缩放都一致，最清晰）", None),
-    ("2560 × 1440", Some((2560, 1440, 100))),
-    ("3440 × 1440（21:9 超宽）", Some((3440, 1440, 100))),
-    ("3840 × 2160（4K）", Some((3840, 2160, 100))),
-    ("5120 × 1440（32:9 超宽）", Some((5120, 1440, 100))),
+/// The sizes 超级屏 offers (`super_screens`: those for a host). The first: this viewer's screen, its
+/// pixels and, on a Mac host, its scale. The big ones twice, the same pixels both times:
+/// at 100 % (the most room for windows) and as HiDPI (200 %: text twice the size). 1440 lines of
+/// 2560 or 3440 would leave a HiDPI desktop too small to be of use.
+pub const SUPER_SCREENS: [(&str, Screen); 7] = [
+    ("和本机屏幕一样（最清晰）", crate::proto::OWN_SCREEN),
+    ("2560 × 1440", (2560, 1440, 100)),
+    ("3440 × 1440（21:9 超宽）", (3440, 1440, 100)),
+    ("3840 × 2160（4K）", (3840, 2160, 100)),
+    ("3840 × 2160（4K）HiDPI", (3840, 2160, 200)),
+    ("5120 × 1440（32:9 超宽）", (5120, 1440, 100)),
+    ("5120 × 1440（32:9 超宽）HiDPI", (5120, 1440, 200)),
 ];
+
+/// Those of SUPER_SCREENS a host with this OS is offered, with their index there. Windows picks the
+/// scale itself (and keeps what its user changes it to), so there is no HiDPI one to choose.
+pub fn super_screens(host_os: u8) -> impl Iterator<Item = (usize, &'static str, Screen)> {
+    let windows = host_os == crate::proto::OS_WINDOWS;
+    SUPER_SCREENS.iter().enumerate().map(|(k, (name, size))| (k, *name, *size)).filter(move |(_, _, size)| !windows || size.2 <= 100)
+}
 
 impl Privacy {
     /// The black cover is on (隐私屏 ticked).
@@ -175,19 +191,19 @@ impl Privacy {
     /// 超级屏 at `screen` was picked: the host's windows gather on one virtual monitor of that size
     /// (熄屏 with a size), also when its displays are dark already. Picking the one that is on
     /// ends it. The mode to send (with `self.screen`), and what to show until the host answers.
-    pub fn super_screen(&mut self, screen: Option<Screen>) -> (u8, &'static str) {
+    pub fn super_screen(&mut self, screen: Screen) -> (u8, &'static str) {
         use crate::proto::*;
-        if self.dark() && self.screen == screen {
+        if self.dark() && self.screen == Some(screen) {
             return self.toggle(PRIVACY_MODE_DISPLAYS_OFF);
         }
         self.asked = PRIVACY_MODE_DISPLAYS_OFF;
         self.fallback = false;
-        self.screen = screen;
+        self.screen = Some(screen);
         (self.asked, "正在切换到超级屏（要几秒）…")
     }
 
-    /// The mode to ask for again after an in-place reconnect (the host turns it off at every
-    /// session end), if any.
+    /// The mode to ask for again after an in-place reconnect, if any. (A host that leaves it on
+    /// meanwhile, `net::Params::resume_privacy`, changes nothing then.)
     pub fn reapply(&self) -> Option<u8> {
         use crate::proto::*;
         match self.state {
@@ -198,8 +214,9 @@ impl Privacy {
     }
 
     /// The host said `state`: what to tell the user (if anything), and a mode to send right away
-    /// (a host too old for 熄屏 took it as off: ask for the black cover instead).
-    pub fn on_state(&mut self, state: u8) -> (Option<&'static str>, Option<u8>) {
+    /// (a host too old for 熄屏 took it as off: ask for the black cover instead). `why`: the host's
+    /// reason for the cover instead of dark displays (empty from hosts before 2026-12-20).
+    pub fn on_state(&mut self, state: u8, why: &str) -> (Option<String>, Option<u8>) {
         use crate::proto::*;
         let was = std::mem::replace(&mut self.state, state);
         let asked = std::mem::replace(&mut self.asked, PRIVACY_MODE_OFF);
@@ -213,11 +230,10 @@ impl Privacy {
             PRIVACY_ON if fallback => {
                 "对方的 uulan 版本较旧，不支持熄屏，已改用隐私屏：对方的显示器盖住了"
             }
-            PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF && self.screen.take().is_some() => {
-                "对方电脑开不了超级屏（要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
-            }
             PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF => {
-                "对方电脑没法熄屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
+                let what = if self.screen.take().is_some() { "开不了超级屏" } else { "没法熄屏" };
+                let why = if why.is_empty() { "Windows 要装 uulan 系统服务和虚拟显示器驱动" } else { why };
+                return (Some(format!("对方电脑{what}（{why}），已改用隐私屏：对方的显示器盖住了")), None);
             }
             PRIVACY_ON if was != PRIVACY_ON => "隐私屏已开启：对方的显示器盖住了，看不到这边的操作",
             PRIVACY_DISPLAYS_OFF if asked == PRIVACY_MODE_DISPLAYS_OFF && self.screen.is_some() => {
@@ -231,7 +247,7 @@ impl Privacy {
             PRIVACY_OFF_AT_HOST => "对方电脑前的人按快捷键关掉了隐私屏",
             _ => return (None, None),
         };
-        (Some(note), None)
+        (Some(note.into()), None)
     }
 }
 
@@ -245,23 +261,56 @@ impl SessionRequest {
         if let Some(f) = crate::discovery::probe(&self.addr, self.port, std::time::Duration::from_millis(500)) {
             let d = f.displays.iter().find(|d| d.id == self.display_id).or_else(|| f.displays.iter().find(|d| d.main));
             self.native = d.map(|d| (d.width as u32, d.height as u32));
+            self.host_os = Some(f.os);
         }
     }
 
+    /// Region updates asked for, of a host that sends them.
+    pub fn regions(&self) -> bool {
+        self.settings.for_host(self.host_os).composes_regions()
+    }
+
+    /// A second screen: the monitor this device asks for, streamed whole and with the pointer in it
+    /// (the main computer's mouse moves it), and nothing that isn't a screen's: no sound (it goes on
+    /// where it was), no clipboard.
+    fn second_screen_params(&self, name: &str) -> Params {
+        let mut s = self.settings.for_host(self.host_os);
+        s.max_resolution = crate::config::Resolution::Native;
+        (s.audio, s.clipboard, s.cursor_in_video) = (false, false, true);
+        let own = self.screen.unwrap_or((1920, 1080, 100));
+        let monitor = crate::second_screen::monitor(own, s.second_screen_text, self.host_os.unwrap_or(crate::proto::OS_MAC));
+        // The monitor may have more pixels than this screen (`second_screen::monitor`): no more
+        // than the screen's are sent.
+        let mut p = s.to_params(&self.password, 0, Some((own.0 as u32, own.1 as u32)), self.hevc_available);
+        if s.codec == crate::config::CodecPref::Auto {
+            p.hevc |= self.hevc_available && monitor.0.max(monitor.1) as u32 > crate::config::H264_MAX_SIDE;
+        }
+        p.screen = Some(monitor);
+        p.viewport = Some((own.0, own.1));
+        p.second_screen = Some(crate::net::ScreenDevice { name: name.to_string(), id: crate::device::id().to_string() });
+        p
+    }
+
     pub fn params(&self, game_mode: bool) -> Params {
-        let mut p = self.settings.to_params(&self.password, self.display_id, self.native, self.hevc_available);
+        if let Some(name) = &self.second_screen {
+            return self.second_screen_params(name);
+        }
+        let s = self.settings.for_host(self.host_os);
+        let mut p = s.to_params(&self.password, self.display_id, self.native, self.hevc_available);
         if let Some((w, h)) = self.size_override {
             p.width = w;
             p.height = h;
-            if self.settings.codec == crate::config::CodecPref::Auto {
-                p.hevc = self.hevc_available
-                    && (self.settings.chroma_444 || self.settings.regions() || w as u64 * h as u64 > 2560 * 1600);
-            }
-            p.regions = self.settings.regions() && p.hevc;
-            p.chroma_444 = self.settings.chroma_444 && p.hevc && !p.regions;
+            p.hevc = s.use_hevc((w as u32, h as u32), self.hevc_available);
+            p.chroma_444 = s.chroma_444_with(p.hevc);
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;
+        }
+        // The host may make a virtual display of this screen's size (熄屏, 超级屏, no monitor of its
+        // own): "automatic" is the codec that carries it.
+        if s.codec == crate::config::CodecPref::Auto && self.size_override.is_none() {
+            let side = self.screen.map_or(0, |(w, h, _)| w.max(h) as u32);
+            p.hevc |= self.hevc_available && side > crate::config::H264_MAX_SIDE;
         }
         p.screen = self.screen;
         // Game mode moves the Mac pointer relatively; without a local cursor the user
@@ -277,6 +326,8 @@ pub struct SessionEnd {
     pub display_id: u32,
     /// Host name reported by the host, if we got that far.
     pub host_name: Option<String>,
+    /// The host's device id (HelloAck; "" from a host older than it), if we got that far.
+    pub host_id: Option<String>,
     /// Display list reported by the host.
     pub displays: Vec<crate::proto::DisplayInfo>,
     /// OS_MAC / OS_WINDOWS reported by the host.
@@ -299,12 +350,30 @@ pub struct SessionCtl {
     pub status: Arc<Mutex<String>>,
     /// Wakes the launcher's UI.
     pub notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called when a session writes settings mid-session (`before`, `after`) so the launcher keeps
+    /// its in-memory config and that session's diff baseline in sync.
+    pub settings_saved: Option<Arc<dyn Fn(&Settings, &Settings) + Send + Sync>>,
+    /// Called when another of the host's displays was picked and is shown (its id): the next
+    /// session with this host starts on it.
+    pub display_picked: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 impl SessionCtl {
     pub fn notify(&self) {
         if let Some(n) = &self.notify {
             n();
+        }
+    }
+
+    pub fn notify_settings_saved(&self, before: &Settings, after: &Settings) {
+        if let Some(f) = &self.settings_saved {
+            f(before, after);
+        }
+    }
+
+    pub fn notify_display_picked(&self, id: u32) {
+        if let Some(f) = &self.display_picked {
+            f(id);
         }
     }
 }
@@ -332,51 +401,130 @@ mod tests {
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
         // A host too old for 熄屏 takes it as off: ask for the cover instead, and explain once
         // the cover comes up (so the fallback note isn't overwritten 2 ms later).
-        let (note, resend) = p.on_state(PRIVACY_OFF);
+        let (note, resend) = p.on_state(PRIVACY_OFF, "");
         assert_eq!(note, None);
         assert_eq!(resend, Some(PRIVACY_MODE_COVER));
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("不支持熄屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("不支持熄屏"));
         assert!(p.cover() && !p.dark());
         assert_eq!(p.reapply(), Some(PRIVACY_MODE_COVER));
         // A host that can't turn its displays off covers them instead.
         p = Privacy::default();
         p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("已改用隐私屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("没法熄屏（Windows 要装"));
+        // It says why, unless it is an older one.
+        p = Privacy::default();
+        p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
+        let note = p.on_state(PRIVACY_ON, "虚拟显示器驱动没有装上").0.unwrap();
+        assert_eq!(note, "对方电脑没法熄屏（虚拟显示器驱动没有装上），已改用隐私屏：对方的显示器盖住了");
         // From cover to dark, and the person at the host turning it off.
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().starts_with("已熄屏"));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().starts_with("已熄屏"));
         assert_eq!(p.reapply(), Some(PRIVACY_MODE_DISPLAYS_OFF));
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_OFF);
         p.toggle(PRIVACY_MODE_COVER);
-        assert!(p.on_state(PRIVACY_OFF_AT_HOST).0.unwrap().contains("快捷键"));
+        assert!(p.on_state(PRIVACY_OFF_AT_HOST, "").0.unwrap().contains("快捷键"));
         assert_eq!(p.reapply(), None);
         assert_eq!(p.toggle(PRIVACY_MODE_COVER).0, PRIVACY_MODE_COVER);
     }
 
     #[test]
+    fn automatic_codec_carries_this_screens_size() {
+        let hevc = |native, screen, available| {
+            let req = SessionRequest {
+                addr: String::new(),
+                port: 0,
+                password: String::new(),
+                display_id: 0,
+                native: Some(native),
+                hevc_available: available,
+                settings: Default::default(),
+                size_override: None,
+                bitrate_override: None,
+                host_os: Some(crate::proto::OS_WINDOWS),
+                screen,
+                second_screen: None,
+            };
+            req.params(false).hevc
+        };
+        // A 2K host: H.264, unless a virtual monitor of this screen's size would not fit it.
+        let qhd = (2560, 1440);
+        assert!(!hevc(qhd, Some((3840, 2160, 150)), true));
+        assert!(hevc(qhd, Some((4608, 2592, 200)), true));
+        assert!(!hevc(qhd, Some((4608, 2592, 200)), false));
+        assert!(hevc((3840, 2160), None, true));
+    }
+
+    #[test]
+    fn a_second_screen_asks_for_a_screen_only() {
+        let mut req = SessionRequest {
+            addr: String::new(),
+            port: 0,
+            password: "pw".into(),
+            display_id: 5,
+            native: Some((3840, 2160)),
+            hevc_available: true,
+            settings: Settings { max_resolution: crate::config::Resolution::R1080, ..Default::default() },
+            size_override: None,
+            bitrate_override: None,
+            host_os: Some(crate::proto::OS_MAC),
+            screen: Some((2360, 1640, 200)),
+            second_screen: Some("iPad".into()),
+        };
+        let p = req.params(true);
+        assert_eq!((p.width, p.height, p.display_id), (0, 0, 0), "the whole of its own display");
+        assert_eq!(p.screen, Some((2360, 1640, 200)));
+        assert!(p.cursor_in_video && !p.audio && !p.clipboard);
+        assert_eq!(p.second_screen.map(|d| d.name).as_deref(), Some("iPad"));
+        assert_eq!(p.bitrate_kbps, Settings::default().bitrate_kbps((2360, 1640)));
+        // It controls it otherwise, as ever.
+        req.second_screen = None;
+        let p = req.params(false);
+        assert_eq!((p.display_id, p.second_screen), (5, None));
+        assert!(p.audio && p.clipboard);
+    }
+
+    #[test]
+    fn hidpi_super_screens_are_for_mac_hosts() {
+        use crate::proto::*;
+        assert_eq!(super_screens(OS_MAC).count(), SUPER_SCREENS.len());
+        let windows: Vec<_> = super_screens(OS_WINDOWS).collect();
+        assert_eq!(windows.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2, 3, 5]);
+        assert!(windows.iter().all(|s| !s.1.contains("HiDPI") && SUPER_SCREENS[s.0] == (s.1, s.2)));
+    }
+
+    #[test]
     fn super_screen_is_dark_with_a_size() {
         use crate::proto::*;
-        let (own, wide, uhd) = (SUPER_SCREENS[0].1, SUPER_SCREENS[2].1, SUPER_SCREENS[3].1);
+        let (own, wide, uhd, uhd_2x) = (SUPER_SCREENS[0].1, SUPER_SCREENS[2].1, SUPER_SCREENS[3].1, SUPER_SCREENS[4].1);
         let mut p = Privacy::default();
         assert_eq!(p.super_screen(wide).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
-        assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_DISPLAYS_OFF), wide));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
+        assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_DISPLAYS_OFF), Some(wide)));
         // Another size while it is on; the same one again turns it off.
         assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
-        assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_DISPLAYS_OFF);
-        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().contains("超级屏已开启"));
-        assert_eq!(p.super_screen(uhd).0, PRIVACY_MODE_OFF);
-        assert!(p.on_state(PRIVACY_OFF).0.unwrap().contains("已恢复"));
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
+        // (The same pixels as HiDPI are another size, too.)
+        for size in [uhd, uhd_2x] {
+            assert_eq!(p.super_screen(size).0, PRIVACY_MODE_DISPLAYS_OFF);
+            assert!(p.on_state(PRIVACY_DISPLAYS_OFF, "").0.unwrap().contains("超级屏已开启"));
+            assert_eq!(p.screen, Some(size));
+        }
+        assert_eq!(p.super_screen(uhd_2x).0, PRIVACY_MODE_OFF);
+        assert!(p.on_state(PRIVACY_OFF, "").0.unwrap().contains("已恢复"));
         assert_eq!(p.screen, None);
+        // From 熄屏 to 超级屏 this viewer's size: not the same (a Mac's 熄屏 leaves the windows).
+        p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
+        assert_eq!(p.super_screen(own).0, PRIVACY_MODE_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
         // 熄屏 picked while it is on ends it too; 熄屏 itself has no size.
         p.super_screen(wide);
-        p.on_state(PRIVACY_DISPLAYS_OFF);
+        p.on_state(PRIVACY_DISPLAYS_OFF, "");
         assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_OFF);
-        p.on_state(PRIVACY_OFF);
+        p.on_state(PRIVACY_OFF, "");
         // A host without a virtual monitor covers its displays instead.
         p.super_screen(wide);
-        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("开不了超级屏"));
+        assert!(p.on_state(PRIVACY_ON, "").0.unwrap().contains("开不了超级屏"));
         assert_eq!((p.reapply(), p.screen), (Some(PRIVACY_MODE_COVER), None));
     }
 
@@ -411,17 +559,21 @@ mod tests {
             fps: 60,
             bitrate_kbps: 20_000,
             hevc: false,
+            prefer_hevc: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: false,
             clipboard: false,
             display_id: 0,
             password: "123456".into(),
-            swap_ctrl_cmd: false,
+            keys: crate::keymap::KeyMap::DIRECT,
             viewport: None,
             screen: None,
             video_transport: crate::config::VideoTransport::Auto,
             regions: false,
+            sharp_pointer: false,
+            resume_privacy: false,
+            second_screen: None,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

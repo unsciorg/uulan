@@ -4,19 +4,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
+/** 传输分辨率上限：默认不限制，按被控端屏幕的原尺寸（不超过手机画面）传。 */
 enum class Resolution(
     val id: String,
     val label: String,
     val reqWidth: Int,
     val reqHeight: Int,
 ) {
-    Native("Native", "原生分辨率", 0, 0),
-    R2160("R2160", "4K  3840×2160", 3840, 2160),
-    R1944("R1944", "1944p  3456×1944", 3456, 1944),
-    R1800("R1800", "1800p  3200×1800", 3200, 1800),
-    R1440("R1440", "2K  2560×1440", 2560, 1440),
-    R1080("R1080", "1080p  1920×1080", 1920, 1080),
-    R720("R720", "720p  1280×720", 1280, 720);
+    Native("Native", "不限制", 0, 0),
+    R2160("R2160", "最高 4K（3840×2160）", 3840, 2160),
+    R1944("R1944", "最高 1944p（3456×1944）", 3456, 1944),
+    R1800("R1800", "最高 1800p（3200×1800）", 3200, 1800),
+    R1440("R1440", "最高 2K（2560×1440）", 2560, 1440),
+    R1080("R1080", "最高 1080p（1920×1080）", 1920, 1080),
+    R720("R720", "最高 720p（1280×720）", 1280, 720);
 
     fun estimate(nativeWidth: Int, nativeHeight: Int): Pair<Int, Int> {
         val nw = if (nativeWidth > 0) nativeWidth else 2560
@@ -27,10 +28,11 @@ enum class Resolution(
     }
 
     companion object {
-        fun fromId(id: String?): Resolution = entries.firstOrNull { it.id == id } ?: R1440
+        fun fromId(id: String?): Resolution = entries.firstOrNull { it.id == id } ?: Native
     }
 }
 
+/** 画质：只管压缩程度（码率），不改变画面大小。 */
 enum class Quality(val id: String, val label: String, val bpp: Double) {
     Smooth("Smooth", "流畅", 0.04),
     High("High", "高清", 0.08),
@@ -73,12 +75,22 @@ enum class VideoTransport(val id: String, val label: String) {
     }
 }
 
-enum class TouchMode(val id: String, val label: String) {
-    Trackpad("trackpad", "触控板模式"),
-    Direct("direct", "屏幕直触模式");
-
+enum class TouchMode(val id: String, val label: String, val note: String) {
+    Direct("direct", "屏幕触控", "点哪里就是哪里：轻点左键，长按右键，按住拖动，双指滑动滚动"),
+    Trackpad("trackpad", "鼠标指针", "屏幕当触控板：单指移动指针，轻点左键，双指轻点右键，长按后拖动，双指滑动滚动");
     companion object {
         fun fromId(id: String?): TouchMode = entries.firstOrNull { it.id == id } ?: Trackpad
+    }
+}
+
+/** 自动隐藏工具栏: when the session's quick rail folds into a small tab on the edge. */
+enum class ToolbarHiding(val id: String, val label: String) {
+    Never("never", "始终显示"),
+    InGameMode("in_game_mode", "游戏模式时隐藏"),
+    Always("always", "一直收起");
+
+    companion object {
+        fun fromId(id: String?): ToolbarHiding? = entries.firstOrNull { it.id == id }
     }
 }
 
@@ -88,7 +100,6 @@ data class ConnectionPreset(
     val id: String,
     val name: String,
     val summary: String,
-    val resolution: Resolution,
     val fps: Int,
     val quality: Quality,
     val codec: CodecPref,
@@ -97,10 +108,9 @@ data class ConnectionPreset(
     companion object {
         val ALL = listOf(
             ConnectionPreset(
-                id = "balanced_2k",
-                name = "2K 超清 120fps",
+                id = "balanced",
+                name = "超清 120fps",
                 summary = "日常推荐，兼顾清晰度与低延迟",
-                resolution = Resolution.R1440,
                 fps = 120,
                 quality = Quality.Ultra,
                 codec = CodecPref.Auto,
@@ -108,29 +118,26 @@ data class ConnectionPreset(
             ),
             ConnectionPreset(
                 id = "hevc_hq",
-                name = "2K 原画 HEVC",
-                summary = "高画质低带宽，使用 HEVC 硬件解码",
-                resolution = Resolution.R1440,
+                name = "原画 60fps",
+                summary = "压缩最少，使用 HEVC 硬件解码",
                 fps = 60,
                 quality = Quality.Original,
                 codec = CodecPref.Hevc,
                 chroma444 = false,
             ),
             ConnectionPreset(
-                id = "smooth_1080",
-                name = "省流流畅 1080p",
-                summary = "弱网 Wi-Fi 下稳定低功耗",
-                resolution = Resolution.R1080,
+                id = "low_data",
+                name = "省流 60fps",
+                summary = "压缩较多、码率低，适合弱网 Wi-Fi",
                 fps = 60,
-                quality = Quality.High,
-                codec = CodecPref.H264,
+                quality = Quality.Smooth,
+                codec = CodecPref.Auto,
                 chroma444 = false,
             ),
             ConnectionPreset(
                 id = "gaming_144",
-                name = "原生高帧率",
-                summary = "最高 144 fps 与原画码率",
-                resolution = Resolution.Native,
+                name = "原画 144fps",
+                summary = "最高帧率与原画码率",
                 fps = 144,
                 quality = Quality.Original,
                 codec = CodecPref.Auto,
@@ -139,8 +146,7 @@ data class ConnectionPreset(
             ConnectionPreset(
                 id = "crisp_444",
                 name = "4:4:4 清晰文字",
-                summary = "2K · 90 fps · 原画 · HEVC 4:4:4（办公/代码）",
-                resolution = Resolution.R1440,
+                summary = "90 fps · 原画 · HEVC 4:4:4（办公/代码）",
                 fps = 90,
                 quality = Quality.Original,
                 codec = CodecPref.Auto,
@@ -151,8 +157,7 @@ data class ConnectionPreset(
         fun matching(settings: StreamSettings, hevc444Available: Boolean): ConnectionPreset? =
             ALL.firstOrNull { p ->
                 val expected444 = hevc444Available && p.chroma444
-                settings.resolution == p.resolution &&
-                    settings.fps == p.fps &&
+                settings.fps == p.fps &&
                     settings.quality == p.quality &&
                     settings.codec == p.codec &&
                     settings.chroma444 == expected444
@@ -161,7 +166,7 @@ data class ConnectionPreset(
 }
 
 data class StreamSettings(
-    val resolution: Resolution = Resolution.R1440,
+    val maxResolution: Resolution = Resolution.Native,
     val fps: Int = 120,
     val quality: Quality = Quality.Ultra,
     val customMbps: Int = 80,
@@ -175,27 +180,41 @@ data class StreamSettings(
     val showStats: Boolean = true,
     val showToolbar: Boolean = true,
     val edgePos: Float = 0.5f,
+    /** 当副屏时：字多大（SecondScreenLabels.textSizes 的 id），以及能不能在副屏上操作主电脑。 */
+    val secondScreenText: String = "normal",
+    val secondScreenInput: Boolean = false,
 ) {
+    /** 画质名加上在这块屏幕上大约要的码率，如「超清（约 149 Mbit/s）」；不知道屏幕大小时只有名字。 */
+    fun qualityLabel(q: Quality, nativeWidth: Int = 0, nativeHeight: Int = 0): String = when {
+        q == Quality.Custom -> "自定义（$customMbps Mbit/s）"
+        nativeWidth <= 0 || nativeHeight <= 0 -> q.label
+        else -> "${q.label}（约 ${(copy(quality = q).bitrateKbps(nativeWidth, nativeHeight) / 1000.0).roundToInt()} Mbit/s）"
+    }
+
     fun bitrateKbps(nativeWidth: Int = 2560, nativeHeight: Int = 1440): Int {
         if (quality == Quality.Custom) {
             return customMbps.coerceIn(2, 400) * 1000
         }
-        val (w, h) = resolution.estimate(nativeWidth, nativeHeight)
+        val (w, h) = maxResolution.estimate(nativeWidth, nativeHeight)
         val px = w.toDouble() * h.toDouble() * fps.toDouble()
         return (px * quality.bpp / 1000.0).toInt().coerceIn(3_000, 400_000)
     }
 
+    /** 一定要 HEVC 的情形。「自动」在更小的画面上也优先 HEVC，但由被控端定（prefer_hevc）。 */
     fun useHevc(nativeWidth: Int = 2560, nativeHeight: Int = 1440, hevcAvailable: Boolean): Boolean = when (codec) {
         CodecPref.H264 -> false
         CodecPref.Hevc -> true
         CodecPref.Auto -> {
-            val (w, h) = resolution.estimate(nativeWidth, nativeHeight)
+            // 不知道对方屏幕多大时按 4K 选：HEVC 大小都行，H.264 编 4K 太慢。
+            val known = nativeWidth > 0 && nativeHeight > 0
+            val (w, h) = maxResolution.estimate(if (known) nativeWidth else 3840, if (known) nativeHeight else 2160)
             hevcAvailable && (chroma444 || w.toLong() * h.toLong() > 2560L * 1600L)
         }
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
-        put("resolution", resolution.id)
+        // 新名字：以前存的 resolution 默认是 2K，分不清是不是自己选的，不再沿用。
+        put("max_resolution", maxResolution.id)
         put("fps", fps)
         put("quality", quality.id)
         put("custom_mbps", customMbps.coerceIn(2, 400))
@@ -211,6 +230,8 @@ data class StreamSettings(
         put("show_stats", showStats)
         put("show_toolbar", showToolbar)
         put("edge_pos", edgePos.toDouble())
+        put("second_screen_text", secondScreenText)
+        put("second_screen_input", secondScreenInput)
     }
 
     fun toConnectParamsJson(
@@ -229,11 +250,12 @@ data class StreamSettings(
             put("host", host)
             put("port", port)
             put("password", password)
-            put("width", resolution.reqWidth)
-            put("height", resolution.reqHeight)
+            put("width", maxResolution.reqWidth)
+            put("height", maxResolution.reqHeight)
             put("fps", fps)
             put("kbps", bitrateKbps(nativeWidth, nativeHeight))
             put("hevc", useHevc(nativeWidth, nativeHeight, hevcAvailable))
+            put("prefer_hevc", codec == CodecPref.Auto && hevcAvailable)
             put("audio", audio)
             put("clipboard", clipboard)
             put("chroma_444", chroma444)
@@ -250,7 +272,7 @@ data class StreamSettings(
         fun fromJson(obj: JSONObject?): StreamSettings {
             if (obj == null) return StreamSettings()
             return StreamSettings(
-                resolution = Resolution.fromId(obj.optString("resolution")),
+                maxResolution = Resolution.fromId(obj.optString("max_resolution")),
                 fps = obj.optInt("fps", 120).let { if (it in FPS_CHOICES) it else 120 },
                 quality = Quality.fromId(obj.optString("quality")),
                 customMbps = obj.optInt("custom_mbps", 80).coerceIn(2, 400),
@@ -264,6 +286,8 @@ data class StreamSettings(
                 showStats = obj.optBoolean("show_stats", true),
                 showToolbar = obj.optBoolean("show_toolbar", true),
                 edgePos = obj.optDouble("edge_pos", 0.5).toFloat().coerceIn(0f, 1f),
+                secondScreenText = obj.optString("second_screen_text", "normal"),
+                secondScreenInput = obj.optBoolean("second_screen_input", false),
             )
         }
     }
@@ -398,6 +422,8 @@ data class DiscoveredHost(
     val via: String = "",
     val macVia: String = "",
     val displays: List<DisplayInfo> = emptyList(),
+    /** 能不能给它当副屏："yes"、"no"（还差虚拟显示器）、"old"（那边的 uulan 太旧）。 */
+    val secondScreen: String = "",
 ) {
     val osLabel: String get() = if (os == 1) "Windows" else "macOS"
 
@@ -423,6 +449,7 @@ data class DiscoveredHost(
                             via = obj.optString("via", ""),
                             macVia = obj.optString("mac_via", ""),
                             displays = DisplayInfo.listFromJson(obj.optJSONArray("displays")),
+                            secondScreen = obj.optString("second_screen", ""),
                         ),
                     )
                 }

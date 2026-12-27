@@ -11,15 +11,21 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.uulan.app.core.SessionEngine
+import com.uulan.app.model.Appearance
 import com.uulan.app.ui.MainScreen
+import com.uulan.app.ui.SecondScreenSession
 import com.uulan.app.ui.SessionScreen
 import com.uulan.app.ui.UulanTheme
 import com.uulan.app.ui.isAppearanceDark
@@ -61,7 +67,9 @@ class MainActivity : ComponentActivity() {
                 applyImmersiveSystemBars(inSession)
             }
 
-            val keepOn = inSession && uiState.mobilePrefs.keepScreenOn
+            val secondScreen = uiState.session?.secondScreen
+            // A screen that shows something stays on.
+            val keepOn = inSession && (uiState.mobilePrefs.keepScreenOn || secondScreen != null)
             LaunchedEffect(keepOn) {
                 if (keepOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -70,19 +78,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            UulanTheme(appearance = uiState.config.ui.appearance) {
-                val activeSession = uiState.session
-                if (activeSession != null) {
-                    SessionScreen(
-                        session = activeSession,
-                        mobilePrefs = uiState.mobilePrefs,
-                        engine = engine,
-                    )
-                } else {
-                    MainScreen(
-                        uiState = uiState,
-                        engine = engine,
-                    )
+            // (Over a picture everything is dark.)
+            UulanTheme(appearance = if (inSession) Appearance.Dark else uiState.config.ui.appearance) {
+                Box(Modifier.fillMaxSize().onSizeChanged { engine.windowSized(it.width, it.height) }) {
+                    val activeSession = uiState.session
+                    if (activeSession != null && secondScreen != null) {
+                        SecondScreenSession(activeSession, secondScreen, uiState.mobilePrefs, engine)
+                    } else if (activeSession != null) {
+                        SessionScreen(ui = uiState, session = activeSession, engine = engine)
+                    } else {
+                        MainScreen(
+                            uiState = uiState,
+                            engine = engine,
+                        )
+                    }
                 }
             }
         }
@@ -112,7 +121,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        engine.onAppForeground(false)
+        // A small window (小窗) is paused too, and goes on showing the picture.
+        if (!isInPictureInPictureMode) engine.onAppForeground(false)
         super.onPause()
+    }
+
+    override fun onStop() {
+        engine.onAppForeground(false)
+        super.onStop()
     }
 }

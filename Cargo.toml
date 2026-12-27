@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "client"]
+members = ["crates/core", "crates/host-core", "crates/ui", "crates/mobile-ffi", "crates/web", "crates/web-viewer", "client"]
 
 [profile.release]
 opt-level = 3
@@ -8,3 +8,8 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The web viewer's core (crates/web-viewer), built by crates/web/build.rs.
+[profile.web]
+inherits = "release"
+lto = "fat"

@@ -19,6 +19,9 @@ public enum P {
     public static let key: UInt8 = 0x03
     public static let mouseButton: UInt8 = 0x04
     public static let scroll: UInt8 = 0x05
+    /// Scroll flags: continuous (trackpad, touch); and coasting on after the fingers.
+    public static let scrollPrecise: UInt8 = 1 << 0
+    public static let scrollCoasting: UInt8 = 1 << 1
     public static let requestKeyframe: UInt8 = 0x06
     public static let cursorShape: UInt8 = 0x07
     public static let cursorSet: UInt8 = 0x08
@@ -141,7 +144,9 @@ public enum P {
     public static let maxMessage = 1 << 20
 
     public static let audioRate = 48_000
-    public static let audioChunkFrames = 240   // 5 ms
+    /// Most frames of sound in a packet (5.3 ms): a small-MTU path takes it, and it is half of what
+    /// Core Audio hands over at a time.
+    public static let audioChunkFrames = 256
 }
 
 public struct Writer {

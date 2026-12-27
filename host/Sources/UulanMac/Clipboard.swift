@@ -89,7 +89,10 @@ final class ClipboardSync {
         filesCopied(urls)
     }
 
+    /// Files copied on this Mac. Those another computer offers (to another session of ours) are not:
+    /// reading their URLs would fetch them.
     private func copiedFiles() -> [URL]? {
+        if RemoteClipFilesOffer.isOn(pb) { return nil }
         let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
         return urls?.isEmpty == false ? urls : nil
     }
@@ -275,6 +278,8 @@ final class RemoteClipFilesOffer: NSObject, NSPasteboardItemDataProvider {
 
     /// Asks clipboard managers not to read (and so fetch) what was only copied (nspasteboard.org).
     static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    /// Tells our own clipboard watchers that these are another computer's files.
+    private static let remoteFilesType = NSPasteboard.PasteboardType("io.github.jizizr.uulan.remote-files")
 
     init(
         clipId: UInt32,
@@ -294,7 +299,20 @@ final class RemoteClipFilesOffer: NSObject, NSPasteboardItemDataProvider {
         for it in items {
             it.setDataProvider(self, forTypes: [.fileURL])
             it.setData(Data(), forType: Self.transientType)
+            it.setData(Data(), forType: Self.remoteFilesType)
         }
+    }
+
+    /// Whether `pb` holds files another computer offers. Reads no file URL, so fetches nothing.
+    static func isOn(_ pb: NSPasteboard) -> Bool {
+        pb.types?.contains(remoteFilesType) ?? false
+    }
+
+    /// Puts the items on `pb`, for this Mac only: Universal Clipboard reads the file URLs at once to
+    /// have them ready for other Apple devices, which would fetch everything on a mere copy (#33).
+    func put(on pb: NSPasteboard) {
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.writeObjects(items)
     }
 
     func withdraw() {

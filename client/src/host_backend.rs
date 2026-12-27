@@ -4,12 +4,14 @@
 //! host takes port / password / on-off from the config.json the UI saves, and reports the
 //! current viewer in service-status.json, which this polls.
 
+use crate::host::vdisplay::Status;
 use crate::host::{self, service, HostOptions, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uulan_core::second_screen::{Peer, Side};
 
-type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
+type StatusFn = Box<dyn Fn(Option<Peer>) + Send + Sync>;
 
 #[derive(Default)]
 pub struct WinHost {
@@ -36,7 +38,7 @@ impl WinHost {
         }
         let cb = self.service_status.clone();
         let _ = std::thread::Builder::new().name("service-status".into()).spawn(move || {
-            let mut last: Option<Option<String>> = None;
+            let mut last: Option<Option<Peer>> = None;
             loop {
                 let now = app_dir().and_then(|d| service::read_status(&d)).flatten();
                 if last.as_ref() != Some(&now) {
@@ -79,6 +81,21 @@ impl uulan_ui::HostBackend for WinHost {
         }
     }
 
+    fn set_web(&self, on: bool) -> Result<Option<u16>, String> {
+        let g = self.server.lock().unwrap();
+        let Some(s) = g.as_ref() else {
+            // The system host does as the saved settings say.
+            let port = uulan_core::config::Config::load().host.port;
+            return Ok(on.then_some(port + uulan_web::PORT_ABOVE));
+        };
+        let dir = app_dir().unwrap_or_else(std::env::temp_dir);
+        s.set_web(on, &dir).map_err(|e| format!("{e:#}"))
+    }
+
+    fn has_web(&self) -> bool {
+        uulan_web::available()
+    }
+
     fn disconnect(&self) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             return s.disconnect();
@@ -86,6 +103,28 @@ impl uulan_ui::HostBackend for WinHost {
         if let Some(d) = app_dir() {
             service::request_disconnect(&d);
         }
+    }
+
+    fn move_second_screen(&self, side: Side) {
+        if let Some(s) = self.server.lock().unwrap().as_ref() {
+            return s.move_second_screen(side);
+        }
+        if let Some(d) = app_dir() {
+            service::request_second_screen(&d, side);
+        }
+    }
+
+    /// The driver comes with the system service, whose host may turn the monitor on (this app's own
+    /// only as administrator).
+    fn second_screen_missing(&self) -> Option<(String, Option<usize>)> {
+        if !service::running() && !host::self_elevated() {
+            let why = match service::state() {
+                None => "没有装系统服务：副屏要用的虚拟显示器随它一起装",
+                Some(_) => "系统服务装了但没有运行",
+            };
+            return Some((why.into(), Some(0)));
+        }
+        host::second_screen::missing().map(|why| (why, Some(0)))
     }
 
     fn set_password(&self, password: &str) {
@@ -117,15 +156,29 @@ impl uulan_ui::HostBackend for WinHost {
                      锁屏、登录界面和 UAC 授权弹窗出现时，对方也看不到。点下面的按钮装上系统服务就好，\
                      或者退出 uulan 后右键它选「以管理员身份运行」。",
         });
-        vec![uulan_ui::Permission {
+        let mut list = vec![uulan_ui::Permission {
             name: "锁屏和 UAC 弹窗（系统服务）",
             granted: current,
             required: false,
-            hint,
+            hint: hint.into(),
             action: if state.is_some() { "更新服务" } else { "安装服务" },
             done: "已安装",
             warning,
-        }]
+        }];
+        // Installed along with the service, which goes without it if that fails.
+        if state.is_some() {
+            let status = host::vdisplay::status_lately();
+            list.push(uulan_ui::Permission {
+                name: "副屏、熄屏、超级屏和没接显示器时（虚拟显示器）",
+                granted: !matches!(status, Status::Missing(_)),
+                required: false,
+                done: if matches!(status, Status::Borrowed) { "借用别的程序装的" } else { "已安装" },
+                hint: if let Status::Missing(why) = status { format!("用不了：{why}").into() } else { "".into() },
+                action: "重新安装",
+                warning: None,
+            });
+        }
+        list
     }
 
     fn autostart(&self) -> Option<bool> {
@@ -136,8 +189,8 @@ impl uulan_ui::HostBackend for WinHost {
         crate::autostart::set(on)
     }
 
-    /// Installs the service (UAC prompt), then starts the app again: the system host needs the
-    /// port this app is listening on.
+    /// Installs the service and the virtual monitor's driver (UAC prompt), then starts the app again:
+    /// the system host needs the port this app is listening on.
     fn open_permission_settings(&self, _index: usize) {
         let _ = std::thread::Builder::new().name("install-service".into()).spawn(|| {
             if service::install_elevated() {

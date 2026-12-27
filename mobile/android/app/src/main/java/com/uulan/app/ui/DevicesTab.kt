@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +50,8 @@ import com.uulan.app.model.ConnectionPreset
 import com.uulan.app.model.DiscoveredHost
 import com.uulan.app.model.DisplayInfo
 import com.uulan.app.model.SavedHost
+import com.uulan.app.model.SecondScreenLabels
+import com.uulan.app.model.SecondScreenState
 import com.uulan.app.model.StreamSettings
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Button
@@ -86,6 +90,8 @@ data class ConnectTarget(
     val initialDisplayId: Int = 0,
     val nativeWidth: Int = 0,
     val nativeHeight: Int = 0,
+    /** Why it can't take a second screen now, or null. */
+    val noSecondScreen: String? = null,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -103,6 +109,9 @@ fun DevicesTab(
     val uriHandler = LocalUriHandler.current
     val pullState = rememberPullToRefreshState()
     var pendingTarget by remember { mutableStateOf<ConnectTarget?>(null) }
+    val labels = engine.secondScreenLabels
+    val prefs = uiState.mobilePrefs
+    fun screenIf(asScreen: Boolean) = if (asScreen) SecondScreenState(portrait = prefs.screenPortrait) else null
 
     val hevc444Available = uiState.codecSummary?.hevc444Available == true
     val activePreset = ConnectionPreset.matching(uiState.config.settings, hevc444Available)
@@ -189,7 +198,7 @@ fun DevicesTab(
                         ) {
                             ConnectionPreset.ALL.forEach { preset ->
                                 val title = if (preset.chroma444 && !hevc444Available) {
-                                    "2K 原画 90fps"
+                                    "原画 90fps"
                                 } else {
                                     preset.name
                                 }
@@ -199,7 +208,6 @@ fun DevicesTab(
                                     onClick = {
                                         engine.updateSettings { cur ->
                                             cur.copy(
-                                                resolution = preset.resolution,
                                                 fps = preset.fps,
                                                 quality = preset.quality,
                                                 codec = preset.codec,
@@ -214,8 +222,8 @@ fun DevicesTab(
                         val s = uiState.config.settings
                         Text(
                             text = activePreset?.let {
-                                if (it.chroma444 && !hevc444Available) "2K · 90 fps · 原画 · 本机不支持 4:4:4" else it.summary
-                            } ?: "当前：${s.resolution.label} · ${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
+                                if (it.chroma444 && !hevc444Available) "90 fps · 原画 · 本机不支持 4:4:4" else it.summary
+                            } ?: "当前：${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
                                 if (s.chroma444) " · 4:4:4" else "",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -250,6 +258,7 @@ fun DevicesTab(
                                 DiscoveredHostRow(
                                     host = host,
                                     hasSavedPassword = engine.savedPasswordFor(host.addr, host.port).isNotEmpty(),
+                                    asScreen = "${host.addr}:${host.port}" in prefs.screenOf,
                                     onClick = {
                                         val native = host.primaryDisplaySize
                                         val savedDisp = uiState.config.hosts
@@ -263,6 +272,7 @@ fun DevicesTab(
                                             initialDisplayId = savedDisp,
                                             nativeWidth = native?.first ?: 0,
                                             nativeHeight = native?.second ?: 0,
+                                            noSecondScreen = noSecondScreen(host.secondScreen),
                                         )
                                     },
                                 )
@@ -330,7 +340,8 @@ fun DevicesTab(
                                 }
                                 BasicComponent(
                                     title = saved.name.ifBlank { saved.addr },
-                                    summary = "$endpoint · $osText" + if (saved.password.isNotEmpty()) " · 已记住密码" else "",
+                                    summary = "$endpoint · $osText" + (if (saved.password.isNotEmpty()) " · 已记住密码" else "") +
+                                        if ("${saved.addr}:${saved.port}" in prefs.screenOf) " · 上次当副屏" else "",
                                     startAction = {
                                         Icon(
                                             painter = rememberSymbolPainter(
@@ -364,6 +375,7 @@ fun DevicesTab(
                                             initialDisplayId = saved.displayId,
                                             nativeWidth = native?.first ?: 0,
                                             nativeHeight = native?.second ?: 0,
+                                            noSecondScreen = noSecondScreen(discMatch?.secondScreen.orEmpty()),
                                         )
                                     },
                                 )
@@ -380,14 +392,17 @@ fun DevicesTab(
         ManualConnectDialog(
             savedHosts = uiState.config.hosts,
             connecting = uiState.connecting,
+            labels = labels,
+            wasScreen = { it in prefs.screenOf },
             onDismiss = onDismissManualDialog,
-            onConnect = { addr, password, rememberPwd ->
+            onConnect = { addr, password, rememberPwd, asScreen ->
                 onDismissManualDialog()
                 engine.connectEndpoint(
                     rawAddr = addr,
                     password = password,
                     rememberPassword = rememberPwd,
                     presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
+                    secondScreen = screenIf(asScreen),
                 )
             },
         )
@@ -398,8 +413,10 @@ fun DevicesTab(
         ConnectPasswordDialog(
             target = target,
             connecting = uiState.connecting,
+            labels = labels,
+            wasScreen = AddressParser.parseHostPort(target.endpoint)?.let { "${it.host}:${it.port}" in prefs.screenOf } == true,
             onDismiss = { pendingTarget = null },
-            onConnect = { password, rememberPwd, displayId, nativeW, nativeH ->
+            onConnect = { password, rememberPwd, displayId, nativeW, nativeH, asScreen ->
                 pendingTarget = null
                 engine.connectEndpoint(
                     rawAddr = target.endpoint,
@@ -410,6 +427,7 @@ fun DevicesTab(
                     nativeWidth = nativeW,
                     nativeHeight = nativeH,
                     presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
+                    secondScreen = screenIf(asScreen),
                 )
             },
         )
@@ -519,6 +537,7 @@ private fun PresetChip(
 private fun DiscoveredHostRow(
     host: DiscoveredHost,
     hasSavedPassword: Boolean,
+    asScreen: Boolean,
     onClick: () -> Unit,
 ) {
     val endpoint = if (host.port == SavedHost.DEFAULT_PORT) host.addr else "${host.addr}:${host.port}"
@@ -545,7 +564,7 @@ private fun DiscoveredHostRow(
         },
         endActions = {
             Text(
-                text = "连接",
+                text = if (asScreen) "当副屏" else "连接",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 color = MiuixTheme.colorScheme.primary,
@@ -561,9 +580,12 @@ private fun DiscoveredHostRow(
 private fun ConnectPasswordDialog(
     target: ConnectTarget,
     connecting: Boolean,
+    labels: SecondScreenLabels,
+    wasScreen: Boolean,
     onDismiss: () -> Unit,
-    onConnect: (password: String, remember: Boolean, displayId: Int?, nativeWidth: Int, nativeHeight: Int) -> Unit,
+    onConnect: (password: String, remember: Boolean, displayId: Int?, nativeWidth: Int, nativeHeight: Int, asScreen: Boolean) -> Unit,
 ) {
+    var asScreen by remember(target) { mutableStateOf(wasScreen && target.noSecondScreen == null) }
     var password by remember(target) { mutableStateOf(target.savedPassword) }
     var rememberPwd by remember(target) { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
@@ -580,8 +602,9 @@ private fun ConnectPasswordDialog(
         show = true,
         onDismissRequest = onDismiss,
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (displays.size > 1) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            UseChoice(asScreen, labels, target.noSecondScreen) { asScreen = it }
+            if (displays.size > 1 && !asScreen) {
                 WindowDropdownPreference(
                     title = "目标显示器",
                     items = displays.mapIndexed { i, d ->
@@ -626,7 +649,7 @@ private fun ConnectPasswordDialog(
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = if (connecting) "连接中…" else "连接",
+                    text = startLabel(asScreen, connecting),
                     enabled = !connecting && password.isNotEmpty(),
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     onClick = {
@@ -637,6 +660,7 @@ private fun ConnectPasswordDialog(
                             picked?.id,
                             picked?.width ?: target.nativeWidth,
                             picked?.height ?: target.nativeHeight,
+                            asScreen,
                         )
                     },
                     modifier = Modifier.weight(1f),
@@ -650,9 +674,12 @@ private fun ConnectPasswordDialog(
 private fun ManualConnectDialog(
     savedHosts: List<SavedHost>,
     connecting: Boolean,
+    labels: SecondScreenLabels,
+    wasScreen: (endpoint: String) -> Boolean,
     onDismiss: () -> Unit,
-    onConnect: (addr: String, password: String, remember: Boolean) -> Unit,
+    onConnect: (addr: String, password: String, remember: Boolean, asScreen: Boolean) -> Unit,
 ) {
+    var asScreen by remember { mutableStateOf(savedHosts.firstOrNull()?.let { wasScreen("${it.addr}:${it.port}") } == true) }
     var address by remember {
         val first = savedHosts.firstOrNull()
         mutableStateOf(
@@ -669,7 +696,8 @@ private fun ManualConnectDialog(
         show = true,
         onDismissRequest = onDismiss,
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            UseChoice(asScreen, labels, null) { asScreen = it }
             TextField(
                 value = address,
                 onValueChange = { next ->
@@ -720,15 +748,21 @@ private fun ManualConnectDialog(
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    text = if (connecting) "连接中…" else "连接",
+                    text = startLabel(asScreen, connecting),
                     enabled = !connecting && address.isNotBlank() && password.isNotEmpty(),
                     colors = ButtonDefaults.textButtonColorsPrimary(),
-                    onClick = { onConnect(address, password, rememberPwd) },
+                    onClick = { onConnect(address, password, rememberPwd, asScreen) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
     }
+}
+
+private fun startLabel(asScreen: Boolean, connecting: Boolean): String = when {
+    connecting -> "连接中…"
+    asScreen -> "开始当副屏"
+    else -> "连接"
 }
 
 private fun applyPresetToSettings(
@@ -738,7 +772,6 @@ private fun applyPresetToSettings(
 ): StreamSettings {
     if (preset == null) return base
     return base.copy(
-        resolution = preset.resolution,
         fps = preset.fps,
         quality = preset.quality,
         codec = preset.codec,

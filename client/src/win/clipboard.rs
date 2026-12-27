@@ -216,8 +216,9 @@ pub fn get_image(hwnd: HWND, max: usize) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Puts a picture (PNG) on the clipboard: as PNG (keeps transparency, what Office and browsers
-/// read) and as a bitmap (CF_DIB, what everything else reads). Returns the sequence number after
-/// our write.
+/// read) and as a bitmap (CF_DIB, what everything else reads). A bitmap has no colour profile, so
+/// the picture's colours must be sRGB (uulan_core::srgb). Returns the sequence number after our
+/// write.
 pub fn set_image(hwnd: HWND, png: &[u8]) -> Result<u32, String> {
     let (w, h, px) = unsafe { wic::decode_bgra(png) }.map_err(|e| format!("can't decode the picture: {e:#}"))?;
     let row = w as usize * 4;

@@ -3,6 +3,7 @@
 //! (host/Sources/UulanMac/HostAdapters.swift): capture + encode, input, pointer, pasteboard,
 //! privacy windows. Rust calls `ls_hs_*`; Swift calls back `uulan_hs_*` with the session's id.
 
+use super::pool::swift;
 use super::{cstr, take};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -12,23 +13,41 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uulan_core::files::{self, ClipFiles, Dir};
-use uulan_core::proto::{self, DisplayInfo};
+use uulan_core::placement::Rect;
+use uulan_core::proto::{self, DisplayInfo, ScrollKind};
+use uulan_core::second_screen::{Desk, Peer, Side};
+use uulan_core::work::Work;
+use uulan_host_core::regions::pace::{Admission, Motion, Pacer, Refine, Refiner};
 use uulan_host_core::regions::{self as host_regions, Job, RegionCoder, Step};
 use uulan_host_core::{
-    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, LinkSource, Privacy, Refusal,
-    Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
+    self as hc, Clipboard, Copied, Cursor, DisplayRequest, FrameOut, Host, HostSession, Input, Kept, LinkSource, Place, Privacy,
+    Refusal, Seen, Service, SessionLink, Video, VideoInfo, VideoSpec, VideoStats,
 };
 
 extern "C" {
     /// libSystem: nonzero on the main thread.
     fn pthread_main_np() -> i32;
+}
+
+swift! {
     fn ls_computer_name() -> *mut c_char;
     fn ls_request_permissions();
     fn ls_hs_displays() -> *mut c_char;
-    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16) -> *mut c_char;
+    fn ls_hs_open(id: u64, token: u32, fd: i32, peer: *const c_char, display_id: u32, req_w: u32, req_h: u32, fps: u32, sw: u16, sh: u16, sc: u16, go_on: bool, device_id: *const c_char, device_name: *const c_char) -> *mut c_char;
+    /// 副屏 (SecondScreen.swift).
+    fn ls_hs_desk(id: u64) -> *mut c_char;
+    fn ls_hs_place(id: u64, x: i32, y: i32) -> *mut c_char;
+    fn ls_hs_leave(id: u64);
     fn ls_hs_close(id: u64);
+    fn ls_hs_look(id: u64) -> u32;
+    fn ls_hs_go_to(id: u64, place: u32) -> *mut c_char;
     /// `regions`: the region updates granted (VideoSpec::regions; 0: plain video).
     fn ls_hs_video_start(id: u64, hevc: bool, chroma_444: bool, cursor_in_video: bool, audio: bool, regions: u32) -> *mut c_char;
+    /// An Intel Mac tries its encoders out (EncoderTrial.swift): ahead of the first session.
+    #[cfg(target_arch = "x86_64")]
+    fn ls_hs_try_encoders();
+    /// ENC_*: what this Mac encodes.
+    fn ls_hs_encoders() -> u32;
     fn ls_hs_video_rate(id: u64, fps: u32, kbps: u32);
     fn ls_hs_video_resize(id: u64, w: u32, h: u32, fps: u32, kbps: u32) -> *mut c_char;
     fn ls_hs_video_keyframe(id: u64);
@@ -37,7 +56,7 @@ extern "C" {
     /// `keycode`: the macOS virtual key code (uulan_core::keymap::to_mac).
     fn ls_hs_key(id: u64, keycode: u16, down: bool, repeat: bool);
     fn ls_hs_button(id: u64, button: u8, down: bool, x: u16, y: u16, at_current: bool);
-    fn ls_hs_scroll(id: u64, dx: i16, dy: i16);
+    fn ls_hs_scroll(id: u64, dx: i16, dy: i16, precise: bool);
     fn ls_hs_move(id: u64, x: u16, y: u16);
     fn ls_hs_rel(id: u64, dx: i16, dy: i16);
     fn ls_hs_release_all(id: u64);
@@ -59,6 +78,12 @@ extern "C" {
     fn ls_hs_privacy_uncover(id: u64);
     fn ls_hs_privacy_image(id: u64, img: *const u8, len: usize);
     fn ls_hs_privacy_dark(id: u64, on: bool) -> bool;
+    fn ls_hs_privacy_on() -> u32;
+    fn ls_hs_privacy_keep(id: u64) -> bool;
+    fn ls_hs_privacy_drop();
+    fn ls_hs_super_screen(id: u64, w: u16, h: u16, scale: u16) -> *mut c_char;
+    fn ls_hs_super_screen_keep(id: u64) -> bool;
+    fn ls_hs_super_screen_off(id: u64, stream: bool);
 }
 
 // ---- the session registry: what Swift's callbacks reach by id ----
@@ -67,24 +92,40 @@ extern "C" {
 struct Ctx {
     link: Arc<SessionLink>,
     video: Mutex<Option<FrameOut>>,
+    /// What the stream is now (MacVideo's).
+    info: Arc<Mutex<VideoInfo>>,
     audio: Mutex<Option<FrameOut>>,
     /// The request, for `uulan_hs_plan` (sizes and rates once the display's size is known).
     plan: Mutex<Option<Plan>>,
     /// Waiting for the first frame of a resize.
     announce: Mutex<Option<Box<dyn FnOnce(u32, bool) + Send>>>,
-    hotkey: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// HEVC region updates (uulan_hs_region_*), once granted.
+    /// Region updates (uulan_hs_region_*), once granted.
     regions: Mutex<Option<Regions>>,
+    /// When the region encoder thread does what. Locked after `regions` if both are.
+    pace: Mutex<Pace>,
+}
+
+#[derive(Default)]
+struct Pace {
+    pacer: Pacer,
+    refiner: Refiner,
 }
 
 /// The region coder of a session and the pictures it is encoding (planned on Swift's region
-/// encoder thread, finished there or in the full-size encoder's output callback).
+/// encoder thread, finished in submission order from VT callbacks or the planner).
 struct Regions {
     tiered: bool,
+    dual: bool,
+    chroma_444: bool,
     coder: Option<RegionCoder>,
-    /// The pictures being encoded, oldest first: atlas and masked ones one at a time, the
-    /// full-size encoder's plain ones up to two (the next is planned while one is in flight).
+    /// At most two. The tail may be a ready move/inline packet waiting on its base.
     jobs: VecDeque<Job>,
+    /// Captures planned since the last `take_stats`, and those sent as whole pictures.
+    planned: u32,
+    whole: u32,
+    /// The atlas encoders are open (uulan_hs_region_ready).
+    ready: bool,
+    motion: Arc<Motion>,
     logged_us: u64,
 }
 
@@ -96,6 +137,8 @@ struct Plan {
 }
 
 static CTXS: LazyLock<Mutex<HashMap<u64, Arc<Ctx>>>> = LazyLock::new(Default::default);
+/// Called for ⌃⌥P while the cover is up, which can be longer than a session (`MacKept`).
+static HOTKEY: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn ctx(id: u64) -> Option<Arc<Ctx>> {
@@ -140,8 +183,11 @@ fn swift_error(v: &Value) -> Option<anyhow::Error> {
 }
 
 fn displays() -> Vec<DisplayInfo> {
-    json_of(unsafe { ls_hs_displays() })
-        .as_array()
+    display_list(&json_of(unsafe { ls_hs_displays() }))
+}
+
+fn display_list(v: &Value) -> Vec<DisplayInfo> {
+    v.as_array()
         .map(|a| {
             a.iter()
                 .map(|d| DisplayInfo {
@@ -170,7 +216,7 @@ impl Host for MacPlatform {
     }
 
     fn caps(&self) -> u32 {
-        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS
+        proto::legacy_caps(proto::OS_MAC) | proto::CAP_HEVC_REGIONS | proto::CAP_REGIONS_ANY_CODEC | proto::CAP_SUPER_SCREEN | proto::CAP_SECOND_SCREEN
     }
 
     fn name(&self) -> String {
@@ -189,55 +235,115 @@ impl Host for MacPlatform {
         Some(Arc::new(MacFiles))
     }
 
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal> {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let ctx = Arc::new(Ctx {
             link: link.clone(),
             video: Mutex::new(None),
+            info: Default::default(),
             audio: Mutex::new(None),
             plan: Mutex::new(None),
             announce: Mutex::new(None),
-            hotkey: Mutex::new(None),
             regions: Mutex::new(None),
+            pace: Mutex::default(),
         });
         CTXS.lock().unwrap().insert(id, ctx);
         let peer = cstr(&link.peer().map(|p| p.ip().to_string()).unwrap_or_default());
         let (sw, sh, sc) = req.screen.unwrap_or((0, 0, 0));
+        let device = req.second_screen.as_ref().map(|d| (cstr(&d.id), cstr(&d.name)));
+        let (dev_id, dev_name) = device.as_ref().map_or((std::ptr::null(), std::ptr::null()), |(i, n)| (i.as_ptr(), n.as_ptr()));
         let v = json_of(unsafe {
-            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc)
+            ls_hs_open(id, link.token(), link.raw_fd(), peer.as_ptr(), req.display_id, req.req.0, req.req.1, req.fps, sw, sh, sc, kept.is_some(), dev_id, dev_name)
         });
         if let Some(why) = v["error"].as_str() {
             CTXS.lock().unwrap().remove(&id);
             return Err(Refusal { status: v["status"].as_u64().unwrap_or(3) as u8, why: why.to_string() });
         }
-        Ok(Box::new(MacSession {
-            id,
-            display: (v["display_id"].as_u64().unwrap_or(0) as u32, v["name"].as_str().unwrap_or("").to_string()),
-        }))
+        Ok(Box::new(MacSession { id, display: v["display_id"].as_u64().unwrap_or(0) as u32, displays: display_list(&v["displays"]) }))
     }
+}
+
+/// An Intel Mac finds out by trying (EncoderTrial.swift), Apple silicon has them all.
+const ENC_HEVC: u32 = 1;
+/// About as fast as H.264.
+const ENC_HEVC_FAST: u32 = 2;
+const ENC_HEVC_REGIONS: u32 = 4;
+const ENC_H264_REGIONS: u32 = 8;
+
+/// Whether HEVC, and which region updates: what the viewer asked for as far as this Mac has it (`mac`:
+/// ENC_*). Where region updates fail after all, plain video of that codec replaces them.
+fn pick_codec(spec: &VideoSpec, mac: u32) -> (bool, u32) {
+    let has = |e: u32| mac & e != 0;
+    if !spec.hevc {
+        return (false, spec.regions);
+    }
+    if spec.regions != 0 && spec.h264_regions && !has(ENC_HEVC_REGIONS) && has(ENC_H264_REGIONS) {
+        return (false, spec.regions);
+    }
+    if !has(ENC_HEVC) || spec.hevc_optional && !has(ENC_HEVC_FAST) {
+        // Who asked for HEVC may compose region updates of that only.
+        return (false, 0);
+    }
+    (true, spec.regions)
 }
 
 struct MacSession {
     id: u64,
-    display: (u32, String),
+    display: u32,
+    displays: Vec<DisplayInfo>,
 }
 
 impl HostSession for MacSession {
     fn displays(&self) -> Vec<DisplayInfo> {
-        displays()
+        self.displays.clone()
     }
 
     fn display(&self) -> (u32, String) {
-        self.display.clone()
+        (self.display, self.displays.iter().find(|d| d.id == self.display).map(|d| d.name.clone()).unwrap_or_default())
+    }
+
+    fn look(&self) -> Option<Seen> {
+        let bits = unsafe { ls_hs_look(self.id) };
+        let on = match bits >> 8 {
+            1 => Some(Place::Home),
+            2 => Some(Place::Other),
+            3 => Some(Place::Virtual),
+            _ => None,
+        };
+        (bits & 1 != 0).then_some(Seen { on, home: bits & 2 != 0, real: bits & 4 != 0 })
+    }
+
+    fn go_to(&self, to: Place) -> anyhow::Result<()> {
+        let place = match to {
+            Place::Home => 1,
+            Place::Other => 2,
+            Place::Virtual => 3,
+        };
+        swift_error(&json_of(unsafe { ls_hs_go_to(self.id, place) })).map_or(Ok(()), Err)
     }
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>> {
         let c = ctx(self.id).ok_or_else(|| anyhow::anyhow!("session stopped during startup"))?;
+        let mut spec = spec;
+        let (hevc, regions) = pick_codec(&spec, unsafe { ls_hs_encoders() });
+        if hevc != spec.hevc {
+            hc::log(if regions != 0 {
+                "H.264 instead of HEVC: this Mac has region updates in that only"
+            } else {
+                "H.264 instead of HEVC: this Mac has no encoder for it, or a slow one"
+            });
+        }
+        (spec.hevc, spec.regions) = (hevc, regions);
         *c.video.lock().unwrap() = Some(out);
         *c.plan.lock().unwrap() = Some(Plan { req: spec.req, viewport: spec.viewport, hevc: spec.hevc, rates: spec.rates });
         if spec.regions != 0 {
             let tiered = spec.regions & uulan_core::regions::CAP_TIERS != 0;
-            *c.regions.lock().unwrap() = Some(Regions { tiered, coder: None, jobs: VecDeque::new(), logged_us: 0 });
+            let dual = spec.regions & uulan_core::regions::CAP_DUAL_ATLAS != 0;
+            let chroma_444 = spec.regions & uulan_core::regions::CAP_444 != 0;
+            let motion = spec.motion.clone();
+            *c.regions.lock().unwrap() =
+                Some(Regions { tiered, dual, chroma_444, coder: None, jobs: VecDeque::new(), planned: 0, whole: 0, ready: false, motion, logged_us: 0 });
+            *c.pace.lock().unwrap() = Pace::default();
         }
         let v = json_of(unsafe {
             ls_hs_video_start(self.id, spec.hevc, spec.chroma_444, spec.cursor_in_video, spec.audio, spec.regions)
@@ -258,7 +364,8 @@ impl HostSession for MacSession {
             encoder: v["encoder"].as_str().unwrap_or("VideoToolbox").to_string(),
             adapter: v["adapter"].as_str().unwrap_or("").to_string(),
         };
-        Ok(Arc::new(MacVideo { id: self.id, info: Mutex::new(info) }))
+        *c.info.lock().unwrap() = info;
+        Ok(Arc::new(MacVideo { id: self.id, info: c.info.clone() }))
     }
 
     fn input(&self) -> Option<Arc<dyn Input>> {
@@ -271,7 +378,7 @@ impl HostSession for MacSession {
         Some(Box::new(MacCursor(self.id)))
     }
 
-    /// The audio is captured with the video (ScreenCaptureKit); this only forwards it.
+    /// The Swift capture session owns system audio; this only forwards it.
     fn start_audio(&self, out: FrameOut) -> Option<Box<dyn Service>> {
         *ctx(self.id)?.audio.lock().unwrap() = Some(out);
         unsafe { ls_hs_audio(self.id, true) };
@@ -299,6 +406,27 @@ impl HostSession for MacSession {
         Ok(paths)
     }
 
+    fn desk(&self) -> Option<Desk> {
+        let v = json_of(unsafe { ls_hs_desk(self.id) });
+        let rect = |v: &Value| {
+            let n = |i: usize| v[i].as_i64().unwrap_or(0) as i32;
+            Rect::new(n(0), n(1), n(2), n(3))
+        };
+        v.is_object().then(|| Desk {
+            main: rect(&v["main"]),
+            others: v["others"].as_array().map(|a| a.iter().map(rect).collect()).unwrap_or_default(),
+            screen: rect(&v["screen"]),
+        })
+    }
+
+    fn place(&self, (x, y): (i32, i32)) -> anyhow::Result<()> {
+        swift_error(&json_of(unsafe { ls_hs_place(self.id, x, y) })).map_or(Ok(()), Err)
+    }
+
+    fn leave(&self) {
+        unsafe { ls_hs_leave(self.id) };
+    }
+
     /// The app's 断开 and 被控 switch end the session on the main thread, which putting the
     /// privacy cover up waits for (HostAdapters.swift): there the session ends without waiting.
     fn may_wait_here(&self) -> bool {
@@ -313,7 +441,7 @@ impl HostSession for MacSession {
 
 struct MacVideo {
     id: u64,
-    info: Mutex<VideoInfo>,
+    info: Arc<Mutex<VideoInfo>>,
 }
 
 impl Video for MacVideo {
@@ -352,16 +480,24 @@ impl Video for MacVideo {
     }
 
     fn take_stats(&self) -> VideoStats {
-        let mut a = [0u64; 20];
+        let mut a = [0u64; 21];
         unsafe { ls_hs_video_stats(self.id, a.as_mut_ptr(), a.len()) };
         let stage = |i: usize| hc::stats::StageSummary { count: a[i], sum_us: a[i + 1], avg_us: a[i + 2], p95_us: a[i + 3], max_us: a[i + 4] };
+        // None planned although pictures went out: the plain encoder is at work.
+        let whole = ctx(self.id).and_then(|c| {
+            let mut g = c.regions.lock().unwrap();
+            let r = g.as_mut()?;
+            let (planned, whole) = (std::mem::take(&mut r.planned), std::mem::take(&mut r.whole));
+            (planned > 0 || a[1] == 0).then_some(whole)
+        });
         VideoStats {
             captured: a[0] as u32,
             encoded: a[1] as u32,
             superseded: a[2] as u32,
             dropped: a[3] as u32,
             keyframes: a[4] as u32,
-            desktop: None,
+            whole,
+            desktop: a[20].checked_sub(1).map(|n| n as u32),
             enc_queue: stage(5),
             encode: stage(10),
             capture_delay: stage(15),
@@ -386,8 +522,8 @@ impl Input for MacInput {
     fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool) {
         unsafe { ls_hs_button(self.0, button, down, x, y, at_current) };
     }
-    fn scroll(&self, dx: i16, dy: i16) {
-        unsafe { ls_hs_scroll(self.0, dx, dy) };
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        unsafe { ls_hs_scroll(self.0, dx, dy, kind.precise()) };
     }
     fn mouse_move(&self, x: u16, y: u16) {
         unsafe { ls_hs_move(self.0, x, y) };
@@ -472,11 +608,25 @@ impl Clipboard for MacClipboard {
 
 struct MacPrivacy(u64);
 
+/// What Swift keeps on this Mac for a viewer that connects again (KeptPrivacy).
+struct MacKept;
+
+impl Drop for MacKept {
+    fn drop(&mut self) {
+        unsafe { ls_hs_privacy_drop() };
+    }
+}
+
+impl MacPrivacy {
+    /// The session isn't ending: its picture is still wanted.
+    fn goes_on(&self) -> bool {
+        ctx(self.0).is_some_and(|c| !c.link.stopped())
+    }
+}
+
 impl Privacy for MacPrivacy {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String> {
-        if let Some(c) = ctx(self.0) {
-            *c.hotkey.lock().unwrap() = Some(Arc::from(on_hotkey));
-        }
+        *HOTKEY.lock().unwrap() = Some(Arc::from(on_hotkey));
         let img = image.unwrap_or_default();
         // Blocks until the windows are up and left out of the capture.
         let v = json_of(unsafe { ls_hs_privacy_cover(self.0, img.as_ptr(), img.len()) });
@@ -488,9 +638,6 @@ impl Privacy for MacPrivacy {
 
     fn uncover(&mut self) {
         unsafe { ls_hs_privacy_uncover(self.0) };
-        if let Some(c) = ctx(self.0) {
-            c.hotkey.lock().unwrap().take();
-        }
     }
 
     fn set_image(&mut self, image: Option<Vec<u8>>) {
@@ -498,16 +645,43 @@ impl Privacy for MacPrivacy {
         unsafe { ls_hs_privacy_image(self.0, img.as_ptr(), img.len()) };
     }
 
-    fn displays_off(&mut self, _screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
-        if unsafe { ls_hs_privacy_dark(self.0, true) } {
+    /// 熄屏 only blacks the displays out, the windows stay where they are; 超级屏 (a `screen`)
+    /// gathers them on a virtual display.
+    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+        if let Some((w, h, scale)) = screen {
+            return swift_error(&json_of(unsafe { ls_hs_super_screen(self.0, w, h, scale) })).map_or(Ok(()), Err);
+        }
+        if !unsafe { ls_hs_privacy_dark(self.0, true) } {
+            anyhow::bail!("显示器没有变黑")
+        }
+        // (After 超级屏: the windows go home.)
+        unsafe { ls_hs_super_screen_off(self.0, self.goes_on()) };
+        Ok(())
+    }
+
+    fn keep_off(&mut self) -> anyhow::Result<()> {
+        // (Displays that light up are blacked out again by PrivacyScreen itself.)
+        if unsafe { ls_hs_super_screen_keep(self.0) } {
             Ok(())
         } else {
-            anyhow::bail!("the displays did not go dark")
+            anyhow::bail!("虚拟显示器不见了")
         }
     }
 
     fn displays_on(&mut self) {
-        unsafe { ls_hs_privacy_dark(self.0, false) };
+        unsafe {
+            ls_hs_super_screen_off(self.0, self.goes_on());
+            ls_hs_privacy_dark(self.0, false);
+        }
+    }
+
+    fn keep(&mut self) -> Option<Kept> {
+        unsafe { ls_hs_privacy_keep(self.0) }.then(|| Box::new(MacKept) as Kept)
+    }
+
+    fn on(&self) -> (bool, bool) {
+        let bits = unsafe { ls_hs_privacy_on() };
+        (bits & 1 != 0, bits & 2 != 0)
     }
 }
 
@@ -577,16 +751,19 @@ pub extern "C" fn uulan_hs_now_us() -> u64 {
     uulan_core::net::now_us()
 }
 
-/// During ls_hs_video_start, once the display's size is known: `out` gets base w, h, stream
-/// w, h, fps, kbps.
+/// Once a display's size is known: `out` gets base w, h, stream w, h, fps, kbps. `full`: the
+/// display's own size whatever resolution the viewer asked for (a virtual display, made for its
+/// screen).
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, out: *mut u32) -> bool {
+pub unsafe extern "C" fn uulan_hs_plan(id: u64, native_w: u32, native_h: u32, full: bool, out: *mut u32) -> bool {
     let Some(c) = ctx(id) else { return false };
     let g = c.plan.lock().unwrap();
     let Some(p) = g.as_ref() else { return false };
     let native = (native_w, native_h);
-    let base = hc::stream::base_size(native, p.req, p.hevc, false);
-    let size = hc::stream::window_size(native, base, p.viewport, 0);
+    // An Intel Mac's HEVC encoders are only sure of H.264's 4096×2304 (a 5K iMac has more).
+    let large = p.hevc && cfg!(not(target_arch = "x86_64"));
+    let base = hc::stream::base_size(native, if full { (0, 0) } else { p.req }, large, false);
+    let size = hc::stream::window_size(base, p.viewport, 0);
     let (fps, kbps) = (p.rates)(base, size);
     let o = std::slice::from_raw_parts_mut(out, 6);
     o.copy_from_slice(&[base.0, base.1, size.0, size.1, fps, kbps]);
@@ -602,33 +779,47 @@ pub unsafe extern "C" fn uulan_hs_frame(id: u64, data: *const u8, len: usize, ke
     }
 }
 
-// ---- HEVC region updates (RegionEncoder.swift) ----
+// ---- region updates (RegionEncoder.swift) ----
 
-/// An NV12 picture's planes (a locked CVPixelBuffer).
+/// An NV12 or 444v picture's planes (a locked CVPixelBuffer).
 #[repr(C)]
-pub struct UulanNv12 {
+pub struct UulanBiPlanar {
     y: *mut u8,
     y_stride: usize,
     uv: *mut u8,
     uv_stride: usize,
+    chroma_444: bool,
+    /// `BiPlanar::bt601`
+    bt601: bool,
 }
 
-impl UulanNv12 {
-    /// The planes' bytes for a `w`×`h` picture.
-    unsafe fn planes<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<(&'a mut [u8], usize, &'a mut [u8], usize)> {
-        let p = p.as_ref()?;
+impl UulanBiPlanar {
+    /// The lengths of the planes' bytes for a `w`×`h` picture.
+    unsafe fn spans(&self, w: u16, h: u16) -> Option<(usize, usize)> {
+        use uulan_core::regions::{span, BiPlanar};
         let (w, h) = (w as usize, h as usize);
-        let ylen = uulan_core::regions::span(w, h, p.y_stride)?;
-        let uvlen = uulan_core::regions::span(w, h / 2, p.uv_stride)?;
-        if p.y.is_null() || p.uv.is_null() {
-            return None;
-        }
-        Some((std::slice::from_raw_parts_mut(p.y, ylen), p.y_stride, std::slice::from_raw_parts_mut(p.uv, uvlen), p.uv_stride))
+        let (bytes, rows) = BiPlanar::chroma_size(w, h, self.chroma_444);
+        let lens = (span(w, h, self.y_stride)?, span(bytes, rows, self.uv_stride)?);
+        (!self.y.is_null() && !self.uv.is_null()).then_some(lens)
     }
 
-    unsafe fn view<'a>(p: *const UulanNv12, w: u16, h: u16) -> Option<uulan_core::regions::Nv12<'a>> {
-        let (y, ys, uv, uvs) = Self::planes(p, w, h)?;
-        uulan_core::regions::Nv12::new(y, ys, uv, uvs, w, h)
+    /// A `w`×`h` NV12 picture to write.
+    unsafe fn planes<'a>(p: *const UulanBiPlanar, w: u16, h: u16) -> Option<uulan_core::regions::Planes<'a>> {
+        let p = p.as_ref().filter(|p| !p.chroma_444)?;
+        let (y, uv) = p.spans(w, h)?;
+        Some(uulan_core::regions::Planes {
+            y: std::slice::from_raw_parts_mut(p.y, y),
+            ys: p.y_stride,
+            uv: std::slice::from_raw_parts_mut(p.uv, uv),
+            uvs: p.uv_stride,
+        })
+    }
+
+    unsafe fn view<'a>(p: *const UulanBiPlanar, w: u16, h: u16) -> Option<uulan_core::regions::BiPlanar<'a>> {
+        let p = p.as_ref()?;
+        let (y, uv) = p.spans(w, h)?;
+        let (y, uv) = (std::slice::from_raw_parts(p.y, y), std::slice::from_raw_parts(p.uv, uv));
+        Some(uulan_core::regions::BiPlanar::new(y, p.y_stride, uv, p.uv_stride, w, h, p.chroma_444)?.bt601(p.bt601))
     }
 }
 
@@ -636,7 +827,7 @@ fn region_log(r: &mut Regions, now: u64) {
     if now.saturating_sub(r.logged_us) >= 5_000_000 {
         if let Some(c) = &mut r.coder {
             if r.logged_us != 0 {
-                hc::log(format!("regions: {} qp {} {}", c.take_stats().summary(), c.qp(), c.choice()));
+                hc::log(format!("regions: {} {}", c.take_stats().summary(), c.choice()));
             } else {
                 c.take_stats();
                 c.choice();
@@ -646,51 +837,64 @@ fn region_log(r: &mut Regions, now: u64) {
     }
 }
 
-/// What the capture `cur` (`w`×`h`) becomes, against `prev`: the capture sent last (null when
-/// none); `busy`: full-size pictures are still being encoded. Returns 0: nothing to send; 1: a
-/// packet was sent as frame `frame_id`; 2: encode, with `out` (9 values): the atlas width and
-/// height (0: the whole capture, full-size encoder), kbps, whether it must be an IDR, up to two
-/// atlas sizes to close first (width, height; 0 none), then the atlas picture's QP (0: the
-/// encoder's rate control at kbps); 3: finish the pictures in flight, then ask again.
+/// See uulan.h. Swift plans on one thread and serializes output across atlas sizes.
+/// An uncommitted region job supplies the next comparison input. A plain picture might
+/// reset all atlas decoders, so a subsequent region update must wait for it.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_hs_region_plan(
     id: u64,
-    prev: *const UulanNv12,
-    cur: *const UulanNv12,
+    prev: *const UulanBiPlanar,
+    cur: *const UulanBiPlanar,
     w: u16,
     h: u16,
     force_key: bool,
     kbps: u32,
+    fps: u32,
+    offered: u32,
     capture_us: u64,
     frame_id: u32,
-    busy: bool,
     out: *mut u32,
 ) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
-    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
-    let prev = UulanNv12::view(prev, w, h);
+    let has_prev = !prev.is_null();
+    let pictures = UulanBiPlanar::view(prev, w, h).zip(UulanBiPlanar::view(cur, w, h));
     let mut g = c.regions.lock().unwrap();
     let Some(r) = g.as_mut() else { return 0 };
     if r.coder.as_ref().is_none_or(|c| c.size() != (w, h)) {
-        r.coder = Some(RegionCoder::new(w, h, r.tiered));
+        let mut coder = RegionCoder::new(w, h, r.tiered).with_dual_atlas(r.dual).with_chroma_444(r.chroma_444);
+        coder.atlases_ready(r.ready);
+        // Another size: another encoder thread, which starts afresh.
+        if r.coder.replace(coder).is_some() {
+            *c.pace.lock().unwrap() = Pace::default();
+        }
         r.jobs.clear();
     }
     let now = uulan_core::net::now_us();
+    // Counted by the coder once, on the call that gets past its first checks.
+    let interacting = r.motion.until() > now;
     region_log(r, now);
-    let step = match r.coder.as_mut().unwrap().begin(prev.is_some(), force_key, kbps, now, busy) {
+    if r.jobs.len() >= 2 {
+        return 3;
+    }
+    let busy = r.jobs.back().is_some_and(|j| !j.region());
+    let step = match r.coder.as_mut().unwrap().begin_paced(has_prev, force_key, kbps, fps, offered, interacting, now, busy) {
         Some(step) => step,
         None => {
-            // Compared without the lock: the full-size encoder's output, landing meanwhile, takes
-            // it to go out.
-            let tiered = r.tiered;
+            let Some((prev, cur)) = pictures else { return 4 };
+            // Avoid holding the session mutex during the parallel pixel comparison.
+            let (tiered, near) = (r.tiered, r.coder.as_ref().is_some_and(|c| c.near()));
             drop(g);
-            let plan = host_regions::analyze(tiered, prev.unwrap(), cur);
+            let plan = host_regions::analyze(tiered, near, prev, cur);
             g = c.regions.lock().unwrap();
             let Some(r) = g.as_mut() else { return 0 };
             let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
-            coder.decide(plan, cur, kbps, now)
+            coder.decide_after(plan, cur, kbps, now, r.jobs.back())
         }
     };
+    if let Some(r) = g.as_mut().filter(|_| !matches!(step, Step::Wait)) {
+        r.planned += 1;
+        r.whole += matches!(&step, Step::Encode(job) if job.atlas.is_none() && !job.ready()) as u32;
+    }
     region_step(&c, g, step, capture_us, frame_id, out)
 }
 
@@ -715,10 +919,11 @@ unsafe fn region_step(
             if let Some(out) = out {
                 out.send_region(bytes, capture_us, uulan_core::net::now_us(), frame_id);
             }
+            region_sent(c);
             1
         }
         Step::Encode(job) => {
-            let o = std::slice::from_raw_parts_mut(out, 10);
+            let o = std::slice::from_raw_parts_mut(out, 14);
             o.fill(0);
             let (aw, ah) = job.atlas.unwrap_or((0, 0));
             o[..4].copy_from_slice(&[aw as u32, ah as u32, job.kbps, job.key as u32]);
@@ -727,60 +932,207 @@ unsafe fn region_step(
                 o[5 + 2 * i] = ch as u32;
             }
             o[8] = job.qp as u32;
-            o[9] = job.estimate as u32;
+            o[9] = job.estimate as u32 | (job.video as u32) << 1;
+            if let Some(extra) = &job.second {
+                o[10..14].copy_from_slice(&[extra.size.0 as u32, extra.size.1 as u32, extra.kbps, extra.key as u32]);
+            }
+            let step = if job.ready() { 5 } else { 2 };
             r.jobs.push_back(job);
-            2
+            step
         }
+    }
+}
+
+/// The atlas sizes to open encoders of ahead (smallest first) into `out` (width, height; room for 8
+/// sizes): how many.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_atlases(id: u64, w: u16, h: u16, out: *mut u32) -> u32 {
+    let Some(c) = ctx(id) else { return 0 };
+    let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return 0 };
+    let sizes = uulan_core::regions::atlas_sizes(tiered, w, h);
+    let o = std::slice::from_raw_parts_mut(out, 16);
+    for (o, &(w, h)) in o.chunks_exact_mut(2).zip(&sizes) {
+        o.copy_from_slice(&[w as u32, h as u32]);
+    }
+    sizes.len().min(8) as u32
+}
+
+/// The atlas encoders are being opened (false), or open: until then changes go as plain pictures.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_ready(id: u64, ready: bool) {
+    let Some(c) = ctx(id) else { return };
+    let mut g = c.regions.lock().unwrap();
+    if let Some(r) = g.as_mut() {
+        r.ready = ready;
+        if let Some(coder) = &mut r.coder {
+            coder.atlases_ready(ready);
+        }
+    }
+}
+
+/// The calling thread's work comes in bursts the stream waits for (uulan_core::work): NULL if the
+/// system can't be told. To be used and freed on that thread.
+#[no_mangle]
+pub extern "C" fn uulan_work_join() -> *mut Box<Work> {
+    Work::join().map_or(std::ptr::null_mut(), |w| Box::into_raw(Box::new(w)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_begin(work: *mut Box<Work>, us: u64) {
+    if let Some(w) = work.as_mut() {
+        w.begin(us);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_end(work: *mut Box<Work>) {
+    if let Some(w) = work.as_mut() {
+        w.end();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_work_leave(work: *mut Box<Work>) {
+    if !work.is_null() {
+        drop(Box::from_raw(work));
+    }
+}
+
+/// A region packet is on its way: the coder's notes on it, which it didn't wait for.
+fn region_sent(c: &Ctx) {
+    if let Some(Regions { coder: Some(coder), .. }) = c.regions.lock().unwrap().as_mut() {
+        coder.sent();
     }
 }
 
 /// Blocks the viewer got blurred, sent again sharp from `cur` (the capture sent last), as
 /// `RegionCoder::refine`: returns and does as `uulan_hs_region_plan`.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanNv12, w: u16, h: u16, kbps: u32, frame_id: u32, busy: bool, out: *mut u32) -> u8 {
+pub unsafe extern "C" fn uulan_hs_region_refine(id: u64, cur: *const UulanBiPlanar, w: u16, h: u16, kbps: u32, frame_id: u32, out: *mut u32) -> u8 {
     let Some(c) = ctx(id) else { return 0 };
-    let Some(cur) = UulanNv12::view(cur, w, h) else { return 0 };
+    let Some(cur) = UulanBiPlanar::view(cur, w, h) else { return 0 };
     let mut g = c.regions.lock().unwrap();
-    let Some(coder) = g.as_mut().and_then(|r| r.coder.as_mut()).filter(|c| c.size() == (w, h)) else { return 0 };
+    let Some(r) = g.as_mut() else { return 0 };
+    let Some(coder) = r.coder.as_mut().filter(|c| c.size() == (w, h)) else { return 0 };
     let now = uulan_core::net::now_us();
-    let step = coder.refine(cur, kbps, now, busy);
+    let step = coder.refine(cur, kbps, now, !r.jobs.is_empty());
     region_step(&c, g, step, now, frame_id, out)
 }
 
-/// When to call `uulan_hs_region_refine` next: µs from now, 0 if nothing is blurred.
+/// Whether to call `uulan_hs_region_refine` now (0), with the encoders idle; `pending`: a capture
+/// is waiting, `backlogged`: the link is behind. Otherwise when to ask again (µs from now), or
+/// `u64::MAX` if nothing is blurred.
 #[no_mangle]
-pub extern "C" fn uulan_hs_region_refine_due(id: u64) -> u64 {
+pub extern "C" fn uulan_hs_region_refine_poll(id: u64, pending: bool, backlogged: bool) -> u64 {
+    let Some(c) = ctx(id) else { return u64::MAX };
+    let mut g = c.regions.lock().unwrap();
+    let Some(r) = g.as_mut() else { return u64::MAX };
+    let now = uulan_core::net::now_us();
+    let gate = r.motion.until();
+    let due = || r.coder.as_mut().and_then(|c| Some((c.refine_due(now)?, c.refine_rough())));
+    let refine = c.pace.lock().unwrap().refiner.poll(now, gate, pending, backlogged, due);
+    match refine {
+        Refine::Now => 0,
+        Refine::Within(us) => us,
+        Refine::Idle => u64::MAX,
+    }
+}
+
+/// A refinement's picture came out of its encoder `took_us` after the refinement started.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_refined(id: u64, took_us: u64) {
+    if let Some(c) = ctx(id) {
+        c.pace.lock().unwrap().refiner.took(took_us);
+    }
+}
+
+/// A capture came (for refinement to keep out of the way of the next).
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_arrived(id: u64) {
+    if let Some(c) = ctx(id) {
+        c.pace.lock().unwrap().refiner.arrived(uulan_core::net::now_us());
+    }
+}
+
+/// When to plan the next capture while a picture is in the encoder ([`Pacer::admission`]): 0 now,
+/// µs from now, or -1: once that picture is done.
+#[no_mangle]
+pub extern "C" fn uulan_hs_region_admit(id: u64, pixels: u64, pictures: u32, submit_us: u64, next_region: bool, now_us: u64, fps: u32, backlog_us: u64) -> i64 {
     let Some(c) = ctx(id) else { return 0 };
-    let g = c.regions.lock().unwrap();
-    g.as_ref().and_then(|r| r.coder.as_ref()).and_then(|c| c.refine_due(uulan_core::net::now_us())).unwrap_or(0)
+    let admission = c.pace.lock().unwrap().pacer.admission(pixels, pictures, submit_us, next_region, now_us, fps, backlog_us);
+    match admission {
+        Admission::Now => 0,
+        Admission::After(us) => us.min(i64::MAX as u64) as i64,
+        Admission::OnCompletion => -1,
+    }
+}
+
+/// A picture came out of the encoder ([`Pacer::observe`]): how long the hardware took (µs); `mpps`:
+/// what it is estimated to sustain.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_hs_region_observe(
+    id: u64,
+    pixels: u64,
+    pictures: u32,
+    prepare_us: u64,
+    submit_us: u64,
+    done_us: u64,
+    key: bool,
+    region: bool,
+    fps: u32,
+    mpps: *mut u32,
+) -> u64 {
+    let Some(c) = ctx(id) else { return done_us.saturating_sub(submit_us) };
+    let mut p = c.pace.lock().unwrap();
+    let busy = p.pacer.observe(pixels, pictures, prepare_us, submit_us, done_us, key, region, fps);
+    if let Some(mpps) = mpps.as_mut() {
+        *mpps = p.pacer.mpps();
+    }
+    busy
 }
 
 /// A plain picture handed to the encoder (out[9] of the plan): `cur` compared with `prev`, for
 /// what region updates would have sent.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanNv12, cur: *const UulanNv12, w: u16, h: u16) {
+pub unsafe extern "C" fn uulan_hs_region_estimate(id: u64, prev: *const UulanBiPlanar, cur: *const UulanBiPlanar, w: u16, h: u16) {
     let Some(c) = ctx(id) else { return };
-    let (Some(prev), Some(cur)) = (UulanNv12::view(prev, w, h), UulanNv12::view(cur, w, h)) else { return };
+    let (Some(prev), Some(cur)) = (UulanBiPlanar::view(prev, w, h), UulanBiPlanar::view(cur, w, h)) else { return };
     let Some(tiered) = c.regions.lock().unwrap().as_ref().map(|r| r.tiered) else { return };
-    let plan = host_regions::analyze(tiered, prev, cur);
+    let plan = host_regions::analyze(tiered, true, prev, cur);
     let mut g = c.regions.lock().unwrap();
     if let Some(Regions { coder: Some(coder), .. }) = g.as_mut() {
         if coder.size() == (w, h) {
-            coder.estimate(plan, cur);
+            coder.estimate(plan, cur, uulan_core::net::now_us());
         }
     }
 }
 
-/// Copies the changed blocks of `cur` into `atlas` (the planned atlas size).
+/// What the newest job sends of `cur`, as the NV12 picture its encoder takes: the changed blocks in an
+/// atlas (the `second`) of the planned size, or all of a 4:4:4 capture.
 #[no_mangle]
-pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanNv12, w: u16, h: u16, atlas: *const UulanNv12) -> bool {
+pub unsafe extern "C" fn uulan_hs_region_pack(id: u64, cur: *const UulanBiPlanar, w: u16, h: u16, out: *const UulanBiPlanar, second: bool) -> bool {
+    use uulan_core::regions::{halve, pack};
     let Some(c) = ctx(id) else { return false };
-    let g = c.regions.lock().unwrap();
-    let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
-    let Some((aw, ah)) = jobs.back().and_then(|j| j.atlas) else { return false };
-    let job = jobs.back().unwrap();
-    let (Some(cur), Some((y, ys, uv, uvs))) = (UulanNv12::view(cur, w, h), UulanNv12::planes(atlas, aw, ah)) else { return false };
-    coder.pack(job, cur, y, ys, uv, uvs)
+    let Some(cur) = UulanBiPlanar::view(cur, w, h) else { return false };
+    // Without the lock: the encoders' outputs need it too.
+    let plan = {
+        let g = c.regions.lock().unwrap();
+        let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_ref() else { return false };
+        let Some(job) = jobs.back() else { return false };
+        if job.atlas.is_none() {
+            None
+        } else {
+            let Some(plan) = coder.part(job, second) else { return false };
+            Some(plan)
+        }
+    };
+    let Some((aw, ah)) = plan.as_ref().map_or(Some((w, h)), |p| p.dimensions(w, h)) else { return false };
+    let Some(out) = UulanBiPlanar::planes(out, aw, ah) else { return false };
+    match plan {
+        Some(plan) => pack(&plan, cur, out),
+        None => halve(cur, out),
+    }
+    .is_some()
 }
 
 /// The atlas encoder couldn't be opened (or packed): the picture goes to the full-size encoder
@@ -797,16 +1149,19 @@ pub unsafe extern "C" fn uulan_hs_region_unavailable(id: u64, out: *mut u32) -> 
     true
 }
 
-/// The oldest picture being encoded failed: its encoder starts over with an IDR.
+/// Abort the whole chain. Swift drains/discards the corresponding VT tickets and reopens the encoders.
 #[no_mangle]
 pub extern "C" fn uulan_hs_region_failed(id: u64) {
     let Some(c) = ctx(id) else { return };
     let mut g = c.regions.lock().unwrap();
     if let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() {
-        if let Some(job) = jobs.pop_front() {
-            coder.failed(&job);
-        }
+        jobs.clear();
+        coder.reset();
     }
+    // What the encoders can do hasn't changed: only the pictures in flight are gone.
+    let mut p = c.pace.lock().unwrap();
+    p.pacer.reset_pipeline();
+    p.refiner.reset();
 }
 
 /// The oldest picture being encoded, its access unit: sent as frame `frame_id` (true), or not (an
@@ -817,6 +1172,9 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     au: *const u8,
     len: usize,
     key: bool,
+    au2: *const u8,
+    len2: usize,
+    key2: bool,
     capture_us: u64,
     encode_done_us: u64,
     frame_id: u32,
@@ -825,13 +1183,20 @@ pub unsafe extern "C" fn uulan_hs_region_finish(
     let mut g = c.regions.lock().unwrap();
     let Some(Regions { coder: Some(coder), jobs, .. }) = g.as_mut() else { return false };
     let Some(job) = jobs.pop_front() else { return false };
-    let Some(p) = coder.finish(job, bytes_arg(au, len), key) else { return false };
+    let second = (len2 != 0).then(|| (bytes_arg(au2, len2), key2));
+    let Some(p) = coder.finish_parts(job, bytes_arg(au, len), key, second) else {
+        // No inline/move packet may escape if the planner is still comparing the next source.
+        coder.reset();
+        return false;
+    };
     coder.commit(frame_id);
-    drop(g);
+    // Keep the coder locked through the enqueue. A simultaneous comparison may turn into
+    // an immediate move/inline packet once it sees an empty job queue.
     let out = c.video.lock().unwrap().clone();
     if let Some(out) = out {
         if p.region {
             out.send_region(p.data, capture_us, encode_done_us, frame_id);
+            coder.sent();
         } else {
             out.send_frame(p.data, p.key, capture_us, encode_done_us, frame_id);
         }
@@ -864,6 +1229,26 @@ pub extern "C" fn uulan_hs_announce(id: u64, first_id: u32, chroma_444: bool) {
     let f = c.announce.lock().unwrap().take();
     if let Some(f) = f {
         f(first_id, chroma_444);
+    }
+}
+
+/// The stream goes on from another display (超级屏, or back) with frame `first_id`.
+#[no_mangle]
+pub extern "C" fn uulan_hs_switched(id: u64, first_id: u32, native_w: u32, native_h: u32, w: u32, h: u32, chroma_444: bool) {
+    let Some(c) = ctx(id) else { return };
+    let (info, chroma_changed) = {
+        let mut i = c.info.lock().unwrap();
+        let changed = i.chroma_444 != chroma_444;
+        (i.native, i.base, i.size, i.chroma_444) = ((native_w, native_h), (w, h), (w, h), chroma_444);
+        (i.clone(), changed)
+    };
+    c.link.video_switched(info, first_id, chroma_changed);
+}
+
+#[no_mangle]
+pub extern "C" fn uulan_hs_displays_changed(id: u64) {
+    if let Some(c) = ctx(id) {
+        c.link.displays_changed();
     }
 }
 
@@ -923,8 +1308,8 @@ pub extern "C" fn uulan_hs_copied_clear(id: u64) {
 
 /// ⌃⌥P typed at this Mac.
 #[no_mangle]
-pub extern "C" fn uulan_hs_privacy_hotkey(id: u64) {
-    let f = ctx(id).and_then(|c| c.hotkey.lock().unwrap().clone());
+pub extern "C" fn uulan_hs_privacy_hotkey() {
+    let f = HOTKEY.lock().unwrap().clone();
     if let Some(f) = f {
         f();
     }
@@ -963,14 +1348,18 @@ pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
 // ---- the server ----
 
 static SERVER: Mutex<Option<Arc<hc::Server>>> = Mutex::new(None);
+static WEB: uulan_web::Switch = uulan_web::Switch::new();
 
-fn status_text(s: &hc::Status) -> String {
-    format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display)
+fn peer(s: &hc::Status) -> Peer {
+    Peer {
+        text: format!("{} · {}×{} @ {} fps · {}", s.peer, s.size.0, s.size.1, s.fps, s.display),
+        second_screen: s.second_screen.clone(),
+    }
 }
 
 /// Starts the host, or (running already) takes the new password and status callback and turns
 /// it back on.
-pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()> {
+pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()> {
     let tlog = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/uulan/telemetry.jsonl"));
     start_with(port, password, on_status, true, tlog)
 }
@@ -979,7 +1368,7 @@ pub fn start(port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + 
 fn start_with(
     port: u16,
     password: &str,
-    on_status: Box<dyn Fn(Option<String>) + Send + Sync>,
+    on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>,
     ask: bool,
     telemetry_log: Option<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -993,17 +1382,22 @@ fn start_with(
             if ask {
                 unsafe { ls_request_permissions() };
             }
-            let opts = hc::Options { port, password: password.to_string(), max_fps: 144, max_kbps: 400_000, telemetry_log, ..Default::default() };
+            let opts = hc::Options { port, password: password.to_string(), max_fps: 144, max_kbps: 400_000, telemetry_log,
+                second_screens: uulan_core::config::data_dir().map(|d| d.join("second-screens.json")),
+                ..Default::default()
+            };
             let s = hc::Server::start(Arc::new(MacPlatform), opts)?;
             hc::log(format!("name: {}", computer_name()));
             for d in displays() {
                 hc::log(format!("display {}: {} {}x{}{}", d.id, d.name, d.width, d.height, if d.main { " (main)" } else { "" }));
             }
+            #[cfg(target_arch = "x86_64")]
+            let _ = std::thread::Builder::new().name("encoder-trial".into()).spawn(|| unsafe { ls_hs_try_encoders() });
             *g = Some(s.clone());
             s
         }
     };
-    server.set_on_status(move |s| on_status(s.as_ref().map(status_text)));
+    server.set_on_status(move |s| on_status(s.as_ref().map(peer)));
     server.set_enabled(true);
     Ok(())
 }
@@ -1011,14 +1405,28 @@ fn start_with(
 /// Off: refuses new viewers and ends the current session (the sockets stay bound, so turning it
 /// back on can't fail on a busy port).
 pub fn stop() {
+    WEB.off();
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.set_enabled(false);
     }
 }
 
+/// The web viewer's page, while the host is on: its port.
+pub fn set_web(on: bool) -> anyhow::Result<Option<u16>> {
+    let Some(server) = SERVER.lock().unwrap().clone() else { return Ok(None) };
+    let dir = uulan_core::config::data_dir().unwrap_or_else(std::env::temp_dir);
+    WEB.set(&server, on, &dir)
+}
+
 pub fn disconnect() {
     if let Some(s) = SERVER.lock().unwrap().as_ref() {
         s.disconnect();
+    }
+}
+
+pub fn move_second_screen(side: Side) {
+    if let Some(s) = SERVER.lock().unwrap().as_ref() {
+        s.move_second_screen(side);
     }
 }
 
@@ -1094,5 +1502,47 @@ pub unsafe extern "C" fn uulan_hs_test_copy_files(paths_json: *const c_char) {
     let c = CTXS.lock().unwrap().values().find(|c| !c.link.stopped()).cloned();
     if let Some(c) = c {
         c.link.copied(Copied::Files(paths));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_by_what_the_mac_encodes() {
+        let pick = |(hevc, hevc_optional, regions, h264_regions), mac| {
+            let spec = VideoSpec {
+                req: (0, 0),
+                regions,
+                viewport: None,
+                hevc,
+                hevc_optional,
+                h264_regions,
+                chroma_444: false,
+                cursor_in_video: false,
+                audio: false,
+                rates: Box::new(|_, _| (60, 20_000)),
+                motion: Default::default(),
+            };
+            pick_codec(&spec, mac)
+        };
+        let silicon = ENC_HEVC | ENC_HEVC_FAST | ENC_HEVC_REGIONS | ENC_H264_REGIONS;
+        let (intel, slow) = (ENC_HEVC | ENC_HEVC_FAST | ENC_H264_REGIONS, ENC_HEVC | ENC_H264_REGIONS);
+        // Automatic, with region updates and without; set to HEVC; set to H.264; an older viewer's automatic.
+        let (auto, plain, hevc, h264, old) =
+            ((true, false, 8, true), (true, true, 0, false), (true, false, 8, false), (false, false, 8, false), (true, false, 8, false));
+        for asked in [auto, plain, hevc, h264, old] {
+            assert_eq!(pick(asked, silicon), (asked.0, asked.2), "Apple silicon does as asked");
+        }
+        for mac in [intel, slow] {
+            assert_eq!(pick(auto, mac), (false, 8), "region updates in H.264");
+            assert_eq!(pick(hevc, mac), (true, 8), "the encoder falls back to plain video");
+            assert_eq!(pick(h264, mac), (false, 8));
+        }
+        assert_eq!((pick(plain, intel), pick(plain, slow)), ((true, 0), (false, 0)));
+        // No region updates at all: HEVC. No HEVC: H.264, with region updates for who composes them.
+        assert_eq!(pick(auto, ENC_HEVC | ENC_HEVC_FAST), (true, 8));
+        assert_eq!((pick(auto, ENC_H264_REGIONS), pick(old, ENC_H264_REGIONS)), ((false, 8), (false, 0)));
     }
 }

@@ -102,12 +102,16 @@ impl LastPicture {
     }
 
     /// WeType put `file` (the contents of picture_file) on the clipboard.
-    pub fn seen(&mut self, file: &[u8], look: impl Fn(&[u8]) -> Option<Look>) -> Seen {
+    /// `looks`: what a picture file looks like (crate::clip_watch::Pictures).
+    pub fn seen(&mut self, file: &[u8], looks: impl Fn(&[u8]) -> Vec<Look>) -> Seen {
         let Some(l) = &mut self.0 else { return Seen::New };
         if !l.current && l.at.elapsed() > LATE {
             return Seen::New;
         }
-        let same = l.png == file || look(&l.png).zip(look(file)).is_some_and(|(a, b)| a.same(&b));
+        let same = l.png == file || {
+            let theirs = looks(file);
+            looks(&l.png).iter().any(|a| theirs.iter().any(|b| a.same(b)))
+        };
         if !same {
             return Seen::New;
         }
@@ -142,8 +146,12 @@ mod tests {
         Look::new(w, h, &px)
     }
 
+    fn looks(b: &[u8]) -> Vec<Look> {
+        look(b).into_iter().collect()
+    }
+
     #[test]
-    fn looks() {
+    fn same_looks() {
         let l = |b: [u8; 4]| look(&b).unwrap();
         assert!(l([40, 30, 100, 255]).same(&l([40, 30, 103, 0])), "another encoding, no transparency");
         assert!(!l([40, 30, 100, 255]).same(&l([40, 30, 160, 255])));
@@ -156,15 +164,15 @@ mod tests {
     fn put_back_but_not_for_ever() {
         let (a, a2, b) = ([40, 30, 100, 255], [40, 30, 101, 0], [40, 30, 200, 255]);
         let mut last = LastPicture::default();
-        assert_eq!(last.seen(&a, look), Seen::New);
+        assert_eq!(last.seen(&a, looks), Seen::New);
         last.copied(&a);
-        assert_eq!(last.seen(&b, look), Seen::New, "another picture");
+        assert_eq!(last.seen(&b, looks), Seen::New, "another picture");
         for _ in 0..PUT_BACK_MAX {
-            assert_eq!(last.seen(&a2, look), Seen::Again(Some(a.to_vec())), "the copied one, not WeType's");
+            assert_eq!(last.seen(&a2, looks), Seen::Again(Some(a.to_vec())), "the copied one, not WeType's");
         }
-        assert_eq!(last.seen(&a2, look), Seen::Again(None));
+        assert_eq!(last.seen(&a2, looks), Seen::Again(None));
         last.copied(&a);
         last.other_copied();
-        assert_eq!(last.seen(&a, look), Seen::Again(None), "late: neither synced nor put over the newer copy");
+        assert_eq!(last.seen(&a, looks), Seen::Again(None), "late: neither synced nor put over the newer copy");
     }
 }

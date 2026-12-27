@@ -3,6 +3,7 @@
 
 use uulan_core::config::Settings;
 use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
+use uulan_core::session::SessionRequest;
 use std::cell::RefCell;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
@@ -149,8 +150,12 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    pub fn new(addr: &str, port: u16) -> Memory {
-        Memory { host: placement::host_key(addr, port), closed: RefCell::new(None) }
+    /// As a host's second screen the window has a place of its own, which is above all the monitor
+    /// it filled.
+    pub fn new(req: &SessionRequest) -> Memory {
+        let host = placement::host_key(&req.addr, req.port);
+        let host = if req.second_screen.is_some() { format!("{host} screen") } else { host };
+        Memory { host, closed: RefCell::new(None) }
     }
 
     pub fn host(&self) -> &str {

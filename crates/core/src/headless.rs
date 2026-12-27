@@ -2,7 +2,7 @@
 //! Used with --headless, and as the session behind the launcher on non-Windows systems.
 
 use crate::net::{now_us, Client, Event};
-use crate::session::SessionCtl;
+use crate::session::{Privacy, SessionCtl};
 #[cfg(not(windows))]
 use crate::session::{SessionEnd, SessionRequest};
 use anyhow::Result;
@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 pub struct HeadlessOptions {
     pub dump: Option<String>,
     pub seconds: Option<u64>,
+    /// Tell the host at the end that the second screen is over (else it waits for a reconnect).
+    pub second_screen: bool,
 }
 
-/// Returns Some(reason) if the host went away.
-fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Result<Option<String>> {
+/// Returns Some(reason) if the host went away. `privacy`: what is on at the host.
+fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>, privacy: &mut Privacy) -> Result<Option<String>> {
     let mut dump = match &o.dump {
         Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => None,
@@ -28,11 +30,15 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut viewport_sent = false;
     let mut privacy_sent = (false, false);
     let mut privacy_swapped = false;
-    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[;WxH…]: 超级屏 at that size 2 s in, the next one every
-    // 10 s, then off.
+    // Test hook: UULAN_TEST_SUPER_SCREEN=WxH[@PCT][;WxH[@PCT]…]: 超级屏 at that size (0x0: --screen's) 2 s in,
+    // the next one every 10 s, then off.
     let mut super_screens: Vec<Option<crate::session::Screen>> = std::env::var("UULAN_TEST_SUPER_SCREEN")
         .map(|v| {
-            let size = |t: &str| t.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?, 100)));
+            let size = |t: &str| {
+                let (size, pct) = t.split_once('@').unwrap_or((t, "100"));
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?, pct.parse().ok()?))
+            };
             v.split(';').map(size).chain([None]).rev().collect()
         })
         .unwrap_or_default();
@@ -41,12 +47,24 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
     let mut audio_last = 0u64;
-    let mut regions = RegionLog::new(client.info.regions, o.dump.as_deref(), (client.info.width, client.info.height))?;
+    let mut regions = RegionLog::new(client.info.regions, client.info.hevc, o.dump.as_deref(), (client.info.width, client.info.height))?;
     // Test hook: UULAN_TEST_KEYFRAME_AT=SECONDS[,SECONDS…] asks for a keyframe then (pictures to
     // check a region stream's canvas against).
     let mut keyframe_at: Vec<u64> = std::env::var("UULAN_TEST_KEYFRAME_AT")
         .map(|v| v.split(',').rev().filter_map(|s| s.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // Takes the sound like a player: 10 ms every 10 ms, as long as the session lasts.
+    let audio = std::sync::Arc::downgrade(&client.audio);
+    std::thread::spawn(move || {
+        let mut sink = [0i16; 960];
+        let mut due = Instant::now();
+        while let Some(audio) = audio.upgrade() {
+            audio.pop(&mut sink, 30);
+            drop(audio);
+            due += Duration::from_millis(10);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
     let mut ended = None;
     loop {
         if o.seconds.is_some_and(|s| start.elapsed() >= Duration::from_secs(s)) {
@@ -90,12 +108,16 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
                     }
                 }
-                Event::Privacy(s) => {
-                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host)")
+                Event::Privacy(s, why) => {
+                    privacy.state = s;
+                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host) {why}")
                 }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
                 Event::Notice(text) => eprintln!("notice: {text}"),
+                Event::SecondScreen(side) => {
+                    eprintln!("second screen: {}", side.map_or("the host's only display", |s| s.label()));
+                }
                 Event::Chroma(is_444) => {
                     eprintln!("host chroma subsampling: {}", if is_444 { "4:4:4" } else { "4:2:0" })
                 }
@@ -150,6 +172,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
             let screen = super_screens.pop().unwrap();
             eprintln!("[{:.1} s] super screen: {screen:?}", started.elapsed().as_secs_f64());
             let mode = if screen.is_some() { crate::proto::PRIVACY_MODE_DISPLAYS_OFF } else { crate::proto::PRIVACY_MODE_OFF };
+            privacy.screen = screen;
             client.input.privacy(mode, screen);
         }
         // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
@@ -229,6 +252,10 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 if ps != 0 && f.key && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
                     eprintln!("stream now {}x{} from keyframe {}", ps >> 48, (ps >> 32) & 0xFFFF, f.id);
                     client.stats.pending_size.store(0, Relaxed);
+                    regions.size = ((ps >> 48) as u32, (ps >> 32) as u32 & 0xFFFF);
+                }
+                if total_frames == 0 && ctl.is_none() {
+                    eprintln!("first picture after {} ms", started.elapsed().as_millis());
                 }
                 total_frames += 1;
                 keyframes += f.key as u64;
@@ -256,18 +283,13 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 break;
             }
         }
-        // Drain audio like a player would (keeps the queue bounded and counts packets).
-        let mut sink = [0i16; 960];
-        while client.audio.queued_ms() > 20 {
-            client.audio.pop(&mut sink, 0);
-        }
         if last_print.elapsed() >= Duration::from_secs(1) {
             let dt = last_print.elapsed().as_secs_f64();
             last_print = Instant::now();
             let s = client.stats.take();
             let ap = client.audio.packets.load(Relaxed);
             let line = format!(
-                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {}",
+                "{:5.1} fps  {:6.1} Mbit/s  采集→收齐 {:5.2} ms (max {:5.2})  rtt {:4.2} ms  重传 {} 丢帧 {} 关键帧请求 {}  音频包 {}/s 丢 {} 断 {} 存 {} ms",
                 s.frames as f64 / dt,
                 s.bytes as f64 * 8.0 / dt / 1e6,
                 s.net_avg_ms,
@@ -278,6 +300,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 s.keyframe_requests,
                 ap - audio_last,
                 client.audio.lost.load(Relaxed),
+                client.audio.dropouts.load(Relaxed),
+                client.audio.queued_ms(),
             );
             audio_last = ap;
             match ctl {
@@ -301,8 +325,32 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     Ok(ended)
 }
 
-pub fn run(client: Client, o: &HeadlessOptions) -> Result<()> {
-    if let Some(why) = receive(&client, o, None)? {
+/// `connect` makes another connection (true: the host's privacy screen is on).
+pub fn run(mut client: Client, o: &HeadlessOptions, connect: impl Fn(bool) -> Result<Client>) -> Result<()> {
+    // Test hook: UULAN_TEST_RECONNECT=SECONDS[,SECONDS…]: after that long each, closes the connection to
+    // make the next one, as new settings do. The other hooks start over then, and --seconds.
+    let again = std::env::var("UULAN_TEST_RECONNECT").unwrap_or_default();
+    let mut privacy = Privacy::default();
+    for seconds in again.split(',').filter_map(|s| s.trim().parse().ok()) {
+        let o = HeadlessOptions { dump: None, seconds: Some(seconds), second_screen: false };
+        if let Some(why) = receive(&client, &o, None, &mut privacy)? {
+            eprintln!("{why}");
+            return Ok(());
+        }
+        let t = Instant::now();
+        client.closer.coming_back();
+        client = connect(privacy.reapply().is_some())?;
+        client.signal_video_ready();
+        eprintln!("connected again in {} ms", t.elapsed().as_millis());
+        if let Some(mode) = privacy.reapply() {
+            client.input.privacy(mode, privacy.screen);
+        }
+    }
+    let ended = receive(&client, o, None, &mut privacy);
+    if o.second_screen {
+        client.input.end_second_screen();
+    }
+    if let Some(why) = ended? {
         eprintln!("{why}");
     }
     Ok(())
@@ -316,6 +364,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         settings: req.settings.clone(),
         display_id: req.display_id,
         host_name: None,
+        host_id: None,
         displays: Vec::new(),
         host_os: None,
         error: None,
@@ -329,6 +378,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     };
     client.signal_video_ready();
     end.host_name = Some(client.info.host_name.clone());
+    end.host_id = Some(client.info.host_id.clone());
     end.displays = client.info.displays.clone();
     end.host_os = Some(client.info.host_os);
     end.display_id = client.info.display_id;
@@ -345,7 +395,8 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     ctl.connected.store(true, Relaxed);
     *ctl.host_os.lock().unwrap() = Some(client.info.host_os);
     ctl.notify();
-    match receive(&client, &HeadlessOptions { dump: None, seconds: None }, Some(&ctl)) {
+    let o = HeadlessOptions { dump: None, seconds: None, second_screen: req.second_screen.is_some() };
+    match receive(&client, &o, Some(&ctl), &mut Privacy::default()) {
         Ok(Some(why)) => end.error = Some(format!("连接已断开：{why}")),
         Ok(None) => {}
         Err(e) => end.error = Some(format!("{e:#}")),
@@ -353,21 +404,22 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     end
 }
 
-/// HEVC region packets received: packets and bytes per route; with --dump, the full-size stream
-/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc`, and `DUMP.idx` lists every frame
+/// Region packets received: packets and bytes per route; with --dump, the full-size stream
+/// goes to the dump, each atlas size's to `DUMP.atlas-WxH.hevc` (or `.h264`), and `DUMP.idx` lists every frame
 /// (`id plain|region route key full# atlas WxH atlas# header-hex`) so the canvas can be rebuilt.
 struct RegionLog {
     on: bool,
     size: (u32, u32),
     packets: [(u64, u64); 6],
     dump: Option<String>,
+    hevc: bool,
     idx: Option<std::io::BufWriter<std::fs::File>>,
     atlases: std::collections::HashMap<(u16, u16), (std::io::BufWriter<std::fs::File>, u64)>,
     full: u64,
 }
 
 impl RegionLog {
-    fn new(on: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
+    fn new(on: bool, hevc: bool, dump: Option<&str>, size: (u32, u32)) -> Result<Self> {
         let idx = match dump {
             Some(d) if on => Some(std::io::BufWriter::new(std::fs::File::create(format!("{d}.idx"))?)),
             _ => None,
@@ -377,10 +429,26 @@ impl RegionLog {
             size,
             packets: [(0, 0); 6],
             dump: dump.map(str::to_string),
+            hevc,
             idx,
             atlases: Default::default(),
             full: 0,
         })
+    }
+
+    fn dump_atlas(&mut self, (w, h): (u16, u16), data: &[u8]) -> Result<(String, String)> {
+        let Some(d) = &self.dump else { return Ok(("-".into(), "-".into())) };
+        let e = match self.atlases.entry((w, h)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.{}", if self.hevc { "hevc" } else { "h264" }))?;
+                v.insert((std::io::BufWriter::new(file), 0))
+            }
+        };
+        e.0.write_all(data)?;
+        let index = e.1;
+        e.1 += 1;
+        Ok((format!("{w}x{h}"), index.to_string()))
     }
 
     /// The access unit of the full-size stream in `f`, if any.
@@ -404,7 +472,8 @@ impl RegionLog {
         self.packets[r].0 += 1;
         self.packets[r].1 += f.data.len() as u64;
         // An inline packet's payload (raw blocks, at most 4 KB) is needed to rebuild the canvas.
-        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - u.data.len()] };
+        let payload = u.data.len() + u.second.as_ref().map_or(0, |b| b.data.len());
+        let header = if route == Route::Inline { &f.data[..] } else { &f.data[..f.data.len() - payload] };
         let hex: String = header.iter().map(|b| format!("{b:02x}")).collect();
         let (mut full, mut atlas, mut atlas_n) = ("-".to_string(), "-".to_string(), "-".to_string());
         let mut out = None;
@@ -415,18 +484,13 @@ impl RegionLog {
                 out = Some(u.data);
             }
             Route::Atlas => {
-                if let (Some(d), Some((w, h))) = (&self.dump, u.plan.dimensions(self.size.0 as u16, self.size.1 as u16)) {
-                    let e = match self.atlases.entry((w, h)) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            let file = std::fs::File::create(format!("{d}.atlas-{w}x{h}.hevc"))?;
-                            v.insert((std::io::BufWriter::new(file), 0))
-                        }
-                    };
-                    e.0.write_all(u.data)?;
-                    atlas = format!("{w}x{h}");
-                    atlas_n = e.1.to_string();
-                    e.1 += 1;
+                if let Some(size) = u.plan.dimensions(self.size.0 as u16, self.size.1 as u16) {
+                    (atlas, atlas_n) = self.dump_atlas(size, u.data)?;
+                    if let Some(extra) = u.second {
+                        let (second, index) = self.dump_atlas(extra.size, extra.data)?;
+                        atlas += &format!(",{second}");
+                        atlas_n += &format!(",{index}");
+                    }
                 }
             }
             _ => {}

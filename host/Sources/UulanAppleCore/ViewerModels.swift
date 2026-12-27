@@ -5,6 +5,8 @@ import Foundation
 
 public enum ViewerMenuEntry {
     case separator
+    /// The title of a group of entries.
+    case header(String)
     case sub(label: String, icon: String?, items: [ViewerMenuEntry])
     case item(label: String, id: UInt32?, checked: Bool, enabled: Bool, keys: String?, hotkey: String?, icon: String?)
 }
@@ -47,8 +49,9 @@ public struct ViewerUIModel {
     public var combos: [[UInt16]] = []
     public var showStats: Bool = false
     public var showToolbar: Bool = true
+    public var edge = ViewerEdge.top
     public var edgePos: CGFloat = 0.5
-    public var swapCtrlCmd: Bool = false
+    public var keys = UulanKeyMap.direct
 
     public init() {}
 
@@ -88,7 +91,8 @@ public struct ViewerUIModel {
         if let n = obj["edge_pos"] as? NSNumber {
             m.edgePos = CGFloat(max(0.0, min(1.0, n.doubleValue)))
         }
-        if let b = obj["swap_ctrl_cmd"] as? Bool { m.swapCtrlCmd = b }
+        if let s = obj["edge_side"] as? String { m.edge = ViewerEdge(rawValue: s) ?? .top }
+        if let a = obj["keys"] as? [NSNumber] { m.keys = UulanKeyMap(a.map(\.intValue)) ?? .direct }
         return m
     }
 
@@ -101,6 +105,10 @@ public struct ViewerUIModel {
                 continue
             }
             guard let label = d["label"] as? String else { continue }
+            if (d["header"] as? Bool) == true {
+                out.append(.header(label))
+                continue
+            }
             if let sub = d["items"] as? [[String: Any]] {
                 out.append(.sub(label: label, icon: d["icon"] as? String, items: parseEntries(sub)))
                 continue
@@ -125,18 +133,47 @@ public struct ViewerUIModel {
     }
 }
 
+/// The edge of the screen the fullscreen floating button is at, and the geometry of it
+/// (uulan_core::overlay; here y goes up).
+public enum ViewerEdge: String, Sendable {
+    case top, left, right, bottom
+
+    /// The floating button (as in uulan_core::overlay): the button itself, the room around it (its
+    /// shadow; the gap to the edge when it is out), and how much of it shows when it is tucked away.
+    public static let body: CGFloat = 36, margin: CGFloat = 8, lip: CGFloat = 11
+
+    /// Where a button of `size` (with the room around it) centered at `pos` (0–1, from the left or
+    /// the top) lies in an area of `area`; `out`: 1 all of it shows, right at the edge, 0 its lip.
+    public func origin(pos: CGFloat, size: CGFloat, out: CGFloat, in area: CGSize) -> CGPoint {
+        func along(_ len: CGFloat) -> CGFloat { min(max(0, (pos * len - size / 2).rounded()), max(0, len - size)) }
+        let hidden = ((size - Self.margin - Self.lip) * (1 - out)).rounded()
+        switch self {
+        case .top: return CGPoint(x: along(area.width), y: area.height - size + hidden)
+        case .bottom: return CGPoint(x: along(area.width), y: -hidden)
+        case .left: return CGPoint(x: -hidden, y: area.height - size - along(area.height))
+        case .right: return CGPoint(x: area.width - size + hidden, y: area.height - size - along(area.height))
+        }
+    }
+
+    /// Let go with its center at `c`: the nearest edge, and where along it.
+    public static func dock(_ c: CGPoint, in area: CGSize) -> (ViewerEdge, CGFloat) {
+        let (w, h) = (max(area.width, 1), max(area.height, 1))
+        let edges: [(ViewerEdge, CGFloat)] = [(.top, h - c.y), (.left, c.x), (.right, w - c.x), (.bottom, c.y)]
+        let edge = edges.min { $0.1 < $1.1 }!.0
+        let pos = edge == .top || edge == .bottom ? c.x / w : (h - c.y) / h
+        return (edge, min(max(0, pos), 1))
+    }
+}
+
 public enum ViewerChromeStyle {
     public static func symbolName(for tool: String, active: Bool) -> String {
         switch tool {
-        case "quality": return "slider.horizontal.3"
-        case "keys": return "keyboard"
-        case "files": return "folder"
+        // (As in 控制中心.)
+        case "quality", "security", "devices", "tools": return menuSymbol(tool) ?? "circle"
         case "audio": return active ? "speaker.wave.2" : "speaker.slash"
-        case "stats": return active ? "chart.bar.fill" : "chart.bar"
         case "fullscreen": return active ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-        case "minimize": return "minus"
-        case "disconnect": return "power"
-        case "more": return "ellipsis.circle"
+        case "center": return "slider.horizontal.3"
+        case "place": return menuSymbol(tool) ?? "circle"
         default: return "circle"
         }
     }
@@ -145,39 +182,35 @@ public enum ViewerChromeStyle {
     public static func menuSymbol(_ icon: String) -> String? {
         switch icon {
         case "display": return "display"
-        case "resolution": return "aspectratio"
-        case "fps": return "speedometer"
+        case "next_display": return "rectangle.2.swap"
         case "quality": return "photo"
-        case "codec": return "film"
         case "audio": return "speaker.wave.2"
-        case "clipboard": return "doc.on.clipboard"
-        case "privacy": return "eye.slash"
-        case "display_off": return "moon"
-        case "privacy_image": return "photo"
-        case "game": return "gamecontroller"
-        case "files": return "folder"
-        case "keys": return "keyboard"
+        case "security": return "lock.shield"
+        case "devices": return "keyboard"
+        case "tools": return "wrench.and.screwdriver"
         case "more": return "ellipsis.circle"
         case "fullscreen": return "arrow.up.left.and.arrow.down.right"
         case "exit_fullscreen": return "arrow.down.right.and.arrow.up.left"
         case "minimize": return "minus.square"
         case "disconnect": return "power"
+        case "place": return "rectangle.on.rectangle"
+        case "input": return "cursorarrow.click"
+        case "text_size": return "textformat.size"
         default: return nil
         }
     }
 
     public static func menuKind(for tool: String) -> String? {
         switch tool {
-        case "quality": return "quality"
-        case "keys": return "keys"
-        case "files": return "files"
-        case "more": return "full"
+        case "quality", "security", "devices", "tools", "place": return tool
+        case "center": return "full"
         default: return nil
         }
     }
 
+    /// Lit while something of its category is on; 声音 and 全屏 say it with their icon.
     public static func isHighlightToggle(_ tool: String) -> Bool {
-        tool == "stats"
+        menuKind(for: tool) != nil
     }
 }
 
@@ -278,24 +311,49 @@ public struct RemoteDirectoryListing {
 // MARK: - Stats Formatting
 
 public enum ViewerCodecLabel {
-    public static func label(hevc: Bool, chroma444: Bool) -> String {
-        hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
+    /// As uulan_core::session_ui::codec_name.
+    public static func label(hevc: Bool, chroma444: Bool, regions: Bool = false) -> String {
+        (hevc ? "HEVC" : "H.264") + (chroma444 ? " 4:4:4" : "") + (regions ? " 局部更新" : "")
     }
 }
 
 public enum ViewerStatsFormatter {
+    /// The lines of the fullscreen statistics panel, name and value (uulan_core::overlay::StatsView).
+    public static func rows(
+        elapsed: Int,
+        width: Int,
+        height: Int,
+        codec: String,
+        fps: Double,
+        mbps: Double,
+        rttUs: UInt64,
+        loss: Double
+    ) -> [(String, String)] {
+        func short(_ v: Double) -> String { String(format: v < 10 ? "%.1f" : "%.0f", v) }
+        return [
+            ("时长", String(format: "%02d:%02d:%02d", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)),
+            ("画面", "\(width)×\(height)"),
+            ("编码", codec),
+            ("帧率", String(format: "%.0f fps", fps)),
+            ("码率", "\(short(mbps)) Mbit/s"),
+            ("网络", "\(short(Double(rttUs) / 1000)) ms"),
+            ("丢包", String(format: "%.1f%%", loss)),
+        ]
+    }
+
     /// UI_SPEC.md: 宽×高 编码 · N fps · RTT N ms · N Mbit/s
     public static func format(
         width: Int,
         height: Int,
         hevc: Bool,
         chroma444: Bool,
+        regions: Bool = false,
         fps: Double,
         rttUs: UInt64,
         mbps: Double,
         videoTcp: Bool = false
     ) -> String {
-        let codec = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444)
+        let codec = ViewerCodecLabel.label(hevc: hevc, chroma444: chroma444, regions: regions)
         let transport = videoTcp ? " TCP" : ""
         let rttMs = Double(rttUs) / 1000.0
         let rttStr = rttMs < 1.0 && rttMs > 0 ? String(format: "%.1f", rttMs) : String(format: "%.0f", rttMs)
@@ -306,6 +364,7 @@ public enum ViewerStatsFormatter {
 
 // MARK: - Connection Presets & Settings (synced with crates/core/src/config.rs)
 
+/// 传输分辨率上限: the host's screen as it is, unless limited (for a GPU that can't keep up).
 public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendable {
     case native = "Native"
     case r2160 = "R2160"
@@ -319,19 +378,19 @@ public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendab
 
     public var label: String {
         switch self {
-        case .native: return "原生分辨率"
-        case .r2160: return "4K  3840×2160"
-        case .r1944: return "1944p  3456×1944"
-        case .r1800: return "1800p  3200×1800"
-        case .r1440: return "2K  2560×1440"
-        case .r1080: return "1080p  1920×1080"
-        case .r720: return "720p  1280×720"
+        case .native: return "不限制"
+        case .r2160: return "最高 4K（3840×2160）"
+        case .r1944: return "最高 1944p（3456×1944）"
+        case .r1800: return "最高 1800p（3200×1800）"
+        case .r1440: return "最高 2K（2560×1440）"
+        case .r1080: return "最高 1080p（1920×1080）"
+        case .r720: return "最高 720p（1280×720）"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .native: return "原生"
+        case .native: return "不限制"
         case .r2160: return "4K"
         case .r1944: return "1944p"
         case .r1800: return "1800p"
@@ -363,6 +422,7 @@ public enum UulanResolution: String, CaseIterable, Codable, Identifiable, Sendab
     }
 }
 
+/// 画质: how hard the picture is compressed (the bitrate), never its size.
 public enum UulanQuality: String, CaseIterable, Codable, Identifiable, Sendable {
     case smooth = "Smooth"
     case high = "High"
@@ -427,7 +487,7 @@ public enum UulanVideoTransport: String, CaseIterable, Codable, Identifiable, Se
 public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public static let fpsChoices: [Int] = [30, 60, 90, 120, 144]
 
-    public var resolution: UulanResolution = .r1440
+    public var maxResolution: UulanResolution = .native
     public var fps: Int = 120
     public var quality: UulanQuality = .ultra
     public var customMbps: Int = 80
@@ -441,6 +501,16 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
 
     public init() {}
 
+    /// A quality's name and what it takes on a screen of this size: "超清（约 149 Mbit/s）".
+    public func qualityLabel(_ q: UulanQuality, native: (width: Int, height: Int)? = nil) -> String {
+        if q == .custom { return "自定义（\(customMbps) Mbit/s）" }
+        guard let native else { return q.label }
+        var s = self
+        s.quality = q
+        let kbps = s.bitrateKbps(size: maxResolution.estimateSize(native: native))
+        return "\(q.label)（约 \(Int((Double(kbps) / 1000).rounded())) Mbit/s）"
+    }
+
     public func bitrateKbps(size: (width: Int, height: Int)) -> Int {
         if quality == .custom {
             return min(max(customMbps, 2), 400) * 1000
@@ -449,6 +519,8 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
         return min(max(Int(px * quality.bpp / 1000.0), 3_000), 400_000)
     }
 
+    /// Whether it takes HEVC whatever the host's encoder is like. Below that size "automatic" asks for
+    /// it too, but leaves it to the host (`preferHevc`).
     public func useHevc(size: (width: Int, height: Int), hevcAvailable: Bool) -> Bool {
         switch codec {
         case .h264: return false
@@ -467,9 +539,10 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
         hevc444Available: Bool = hevc444Supported(),
         viewport: (width: Int, height: Int)? = nil
     ) -> ViewerParams {
-        let req = resolution.requestSize
-        let est = resolution.estimateSize(native: nativeSize)
-        let hevc = useHevc(size: est, hevcAvailable: hevcAvailable)
+        let req = maxResolution.requestSize
+        let est = maxResolution.estimateSize(native: nativeSize)
+        // A screen of unknown size may be 4K: the codec that does both.
+        let hevc = useHevc(size: maxResolution.estimateSize(native: nativeSize ?? (3840, 2160)), hevcAvailable: hevcAvailable)
         return ViewerParams(
             host: host,
             port: port,
@@ -479,6 +552,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
             fps: fps,
             kbps: bitrateKbps(size: est),
             hevc: hevc,
+            preferHevc: codec == .auto && hevcAvailable,
             audio: audio,
             clipboard: clipboard,
             chroma444: hevc && chroma444 && hevc444Available,
@@ -493,6 +567,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
 // MARK: - In-Place Reconnect Coordinator
 
 /// Coordinates in-place reconnects with automatic rollback to the last known good `ViewerParams`.
+/// (`detachCurrent` ends the session there is, `ViewerSession.leave`, and returns what that did.)
 public final class ViewerReconnectCoordinator {
     private let lock = NSLock()
     private var _lastGoodParams: ViewerParams
@@ -530,7 +605,7 @@ public final class ViewerReconnectCoordinator {
         to newParams: ViewerParams,
         viewport: (width: Int, height: Int)?,
         ffi: UulanViewerFFI = UulanViewerFFI.shared,
-        detachCurrent: () -> Void,
+        detachCurrent: () -> String?,
         attachSession: @escaping (ViewerSession) -> Void,
         onReconnected: @escaping (ViewerInfo) -> Void,
         onRollbackSucceeded: @escaping (_ errorMessage: String) -> Void,
@@ -551,7 +626,8 @@ public final class ViewerReconnectCoordinator {
             attempt.viewport = vp
             fallback.viewport = vp
         }
-        detachCurrent()
+        attempt.resume = detachCurrent()
+        fallback.resume = attempt.resume
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
@@ -604,7 +680,7 @@ public final class ViewerReconnectCoordinator {
         screen: (width: Int, height: Int, scale: Int)?,
         viewport: (width: Int, height: Int)?,
         ffi: UulanViewerFFI = UulanViewerFFI.shared,
-        detachCurrent: () -> Void,
+        detachCurrent: () -> String?,
         attachSession: @escaping (ViewerSession) -> Void,
         onReconnected: @escaping (ViewerInfo) -> Void,
         onFatalFailure: @escaping (_ errorMessage: String) -> Void
@@ -625,7 +701,7 @@ public final class ViewerReconnectCoordinator {
         if let vp = viewport, vp.width >= 64, vp.height >= 64 {
             attempt.viewport = vp
         }
-        detachCurrent()
+        attempt.resume = detachCurrent()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lastErr = "连接失败"

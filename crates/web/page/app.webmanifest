@@ -1,0 +1,10 @@
+{
+  "name": "uulan 网页控制",
+  "short_name": "uulan",
+  "start_url": "/",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "background_color": "#101216",
+  "theme_color": "#101216",
+  "icons": [{ "src": "icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }]
+}

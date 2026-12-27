@@ -47,7 +47,7 @@ final class Downscaler {
     private let debug = ProcessInfo.processInfo.environment["UULAN_SCALER_DEBUG"] != nil
 
     init?() {
-        guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
+        guard let dev = screenGPU(), let q = dev.makeCommandQueue() else { return nil }
         do {
             let lib = try dev.makeLibrary(source: Self.shader, options: nil)
             guard let fn = lib.makeFunction(name: "area") else { return nil }
@@ -92,7 +92,6 @@ final class Downscaler {
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let dst = out else { return nil }
         CVBufferPropagateAttachments(src, dst)
         let t0 = Clock.nowUs()
-        // Keep the CVMetalTextures alive until the GPU is done.
         guard let sy = texture(src, plane: 0, format: .r8Unorm), let sc = texture(src, plane: 1, format: .rg8Unorm),
               let dy = texture(dst, plane: 0, format: .r8Unorm), let dc = texture(dst, plane: 1, format: .rg8Unorm),
               let sY = CVMetalTextureGetTexture(sy), let sC = CVMetalTextureGetTexture(sc),
@@ -110,14 +109,29 @@ final class Downscaler {
             enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
         }
         enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else { return nil }
-        if debug {
-            dbgSum &+= Clock.nowUs() &- t0; dbgN += 1
-            dbgGpu += (cb.gpuEndTime - cb.gpuStartTime) * 1e6
-            if dbgN == 100 { log("scaler: avg \(dbgSum / 100) us, gpu \(Int(dbgGpu / 100)) us"); dbgSum = 0; dbgN = 0; dbgGpu = 0 }
+        cb.addCompletedHandler { [self] cb in
+            // The pictures and their textures stay alive until the GPU is done. (Never `lock` here:
+            // held while waiting below, for word that comes after this handler returns.)
+            withExtendedLifetime((src, dst, sy, sc, dy, dc)) {}
+            if let error = cb.error { log("scaler: \(error)") }
+            if debug { debugLog(cb, since: t0) }
         }
+        cb.commit()
+        // Not until it is done: from here on the encoder waits for the GPU's writes by itself. (Not
+        // before: now and then it encodes what the buffer held.)
+        #if arch(x86_64)
+        // On an Intel Mac the encoder may be another chip.
+        cb.waitUntilCompleted()
+        #else
+        cb.waitUntilScheduled()
+        #endif
         return dst
+    }
+
+    private func debugLog(_ cb: MTLCommandBuffer, since t0: UInt64) {
+        // Metal calls the handlers one at a time.
+        dbgSum &+= Clock.nowUs() &- t0; dbgN += 1
+        dbgGpu += (cb.gpuEndTime - cb.gpuStartTime) * 1e6
+        if dbgN == 100 { log("scaler: avg \(dbgSum / 100) us, gpu \(Int(dbgGpu / 100)) us"); dbgSum = 0; dbgN = 0; dbgGpu = 0 }
     }
 }

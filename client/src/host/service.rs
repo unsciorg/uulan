@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use uulan_core::second_screen::{Peer, Side};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0};
 use windows::Win32::Security::{
@@ -345,8 +346,10 @@ pub fn install() -> Result<()> {
         // The virtual monitor for when this PC has none (vdisplay.rs): not having it is no reason
         // to fail the service.
         let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
-        if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd"), old_vdd.as_deref()) {
-            crate::setup::log_line(true, &format!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}"));
+        let vdd = super::vdisplay::install(&me.parent().unwrap().join("vdd"), old_vdd.as_deref());
+        super::vdisplay::remember_install(&vdd);
+        if let Err(e) = vdd {
+            crate::setup::log_line(true, &format!("虚拟显示器没有装上（熄屏、超级屏用不了，没有显示器时连不上）：{e:#}"));
         }
         StartServiceW(svc.0, None).context("无法启动服务")?;
         if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {
@@ -367,6 +370,7 @@ pub fn uninstall() -> Result<()> {
     unsafe { DeleteService(svc.0)? };
     firewall(false);
     let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
+    super::vdisplay::cleanup();
     super::vdisplay::uninstall(old_vdd.as_deref());
     super::display_off::recover();
     super::privacy::show_pointer();
@@ -798,7 +802,7 @@ fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
     let user = user_config().map(|c| c.host);
     match user {
         Some(h) => {
-            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);
+            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled || c.web != h.web);
             if changed {
                 if let Ok(b) = serde_json::to_vec(&h) {
                     let _ = std::fs::write(cache_path(), b);
@@ -896,12 +900,19 @@ pub fn run_system_host() -> Result<()> {
             }
         }
     };
-    let peer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let peer: Arc<Mutex<Option<Peer>>> = Arc::new(Mutex::new(None));
     {
         let peer = peer.clone();
         server.set_on_status(Box::new(move |p| *peer.lock().unwrap() = p));
     }
     server.set_enabled(effective(&cfg));
+    // Tried again only when a switch changes: the port may stay taken.
+    let web = |c: &HostConfig| {
+        if let Err(e) = server.set_web(c.web && effective(c), &data_dir()) {
+            log(format!("web: {e:#}"));
+        }
+    };
+    web(&cfg);
     let mut signed_in = user_data_dir().is_some();
     // Someone already signed in when this host starts (the service restarted, an update): as if
     // they had just signed in.
@@ -923,6 +934,9 @@ pub fn run_system_host() -> Result<()> {
         }
         if effective(&c) != effective(&cfg) {
             server.set_enabled(effective(&c));
+        }
+        if (c.web, effective(&c)) != (cfg.web, effective(&cfg)) {
+            web(&c);
         }
         cfg = c;
 
@@ -951,12 +965,20 @@ pub fn run_system_host() -> Result<()> {
             let cmd = dir.join("service-cmd");
             if let Ok(s) = std::fs::read_to_string(&cmd) {
                 let _ = std::fs::remove_file(&cmd);
-                if s.trim() == "disconnect" {
-                    server.disconnect();
+                match s.trim().split_once(' ') {
+                    None if s.trim() == "disconnect" => server.disconnect(),
+                    Some(("second-screen", side)) => {
+                        if let Some(side) = side.parse().ok().and_then(Side::from_code) {
+                            server.move_second_screen(side);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            let now = peer.lock().unwrap().clone();
             let st = serde_json::json!({
-                "peer": *peer.lock().unwrap(),
+                "peer": now.as_ref().map(|p| &p.text),
+                "second_screen": now.as_ref().and_then(|p| p.second_screen.as_ref()),
                 "enabled": effective(&cfg),
                 "pid": std::process::id(),
                 "time": crate::config::unix_now(),
@@ -970,10 +992,18 @@ pub fn run_system_host() -> Result<()> {
 }
 
 /// The app's side of service-status.json: the current viewer, if the system host is alive.
-pub fn read_status(dir: &Path) -> Option<Option<String>> {
+pub fn read_status(dir: &Path) -> Option<Option<Peer>> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("service-status.json")).ok()?).ok()?;
     let fresh = v["time"].as_u64().is_some_and(|t| crate::config::unix_now().saturating_sub(t) <= 5);
-    fresh.then(|| v["peer"].as_str().map(str::to_string))
+    fresh.then(|| {
+        let text = v["peer"].as_str()?.to_string();
+        Some(Peer { text, second_screen: serde_json::from_value(v["second_screen"].clone()).ok().flatten() })
+    })
+}
+
+/// The app asks the system host to move the second screen it serves.
+pub fn request_second_screen(dir: &Path, side: Side) {
+    let _ = std::fs::write(dir.join("service-cmd"), format!("second-screen {}", side.code()));
 }
 
 /// The app asks the system host to end the current session.

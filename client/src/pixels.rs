@@ -123,6 +123,97 @@ fn write_chroma(rows: &[Vec<i32>; 2], y: usize, w: usize, uv: &mut [u8]) {
     }
 }
 
+/// For each of `dst` output pixels, the source pixels under it and how much of each.
+fn areas(src: u32, dst: u32) -> Vec<Vec<(usize, f32)>> {
+    let step = src as f32 / dst as f32;
+    (0..dst)
+        .map(|i| {
+            let (a, b) = (i as f32 * step, ((i + 1) as f32 * step).min(src as f32));
+            (a as usize..(b.ceil() as usize).min(src as usize))
+                .map(|s| (s, b.min(s as f32 + 1.0) - a.max(s as f32)))
+                .filter(|(_, part)| *part > 1e-3)
+                .collect()
+        })
+        .collect()
+}
+
+/// A straight-alpha BGRA picture at another size, each new pixel the average of what it covers:
+/// made smaller, thin lines get fainter but none is skipped.
+pub fn resize_bgra(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32)) -> Vec<u8> {
+    if (sw, sh) == (dw, dh) {
+        return src.to_vec();
+    }
+    let (cols, rows) = (areas(sw, dw), areas(sh, dh));
+    let mut out = Vec::with_capacity((dw * dh * 4) as usize);
+    for row in &rows {
+        for col in &cols {
+            // Premultiplied, so transparent pixels don't lend their colour.
+            let (mut c, mut alpha, mut area) = ([0f32; 3], 0f32, 0f32);
+            for &(y, wy) in row {
+                for &(x, wx) in col {
+                    let px = &src[(y * sw as usize + x) * 4..][..4];
+                    let a = px[3] as f32 * wx * wy;
+                    (0..3).for_each(|k| c[k] += px[k] as f32 * a);
+                    alpha += a;
+                    area += wx * wy;
+                }
+            }
+            let a = (alpha / area).round() as u8;
+            match a {
+                0 => out.extend([0; 4]),
+                _ => out.extend([(c[0] / alpha).round() as u8, (c[1] / alpha).round() as u8, (c[2] / alpha).round() as u8, a]),
+            }
+        }
+    }
+    out
+}
+
+/// A Windows pointer at another size. `bgra` is its straight-alpha picture; `invert` marks the
+/// pixels that show the negative of the screen under them, all there is to the standard text
+/// pointer. A picture can't do that: they become black with a white outline, seen on anything.
+/// Their lines are one pixel wide, so each stays at least `stroke` wide whatever the size.
+pub fn pointer_image(bgra: &[u8], invert: &[bool], (sw, sh): (u32, u32), (dw, dh): (u32, u32), stroke: u32) -> Vec<u8> {
+    let mut out = resize_bgra(bgra, (sw, sh), (dw, dh));
+    if !invert.contains(&true) {
+        return out;
+    }
+    let (w, h, stroke) = (dw as i32, dh as i32, stroke.max(1) as i32);
+    // The output pixels a source one turns into.
+    let span = |i: u32, src: u32, dst: u32| {
+        let edge = |i: u32| ((i * dst) as f32 / src as f32).round() as i32;
+        let (a, b) = (edge(i), edge(i + 1));
+        if b > a { (a, b) } else { ((i * dst / src) as i32, (i * dst / src) as i32 + 1) }
+    };
+    let before = (stroke - 1) / 2;
+    let mut line = vec![false; (dw * dh) as usize];
+    for (i, _) in invert.iter().enumerate().filter(|(_, &v)| v) {
+        let (x, y) = (span(i as u32 % sw, sw, dw), span(i as u32 / sw, sh, dh));
+        for ty in (y.0 - before).max(0)..(y.1 - before + stroke - 1).min(h) {
+            for tx in (x.0 - before).max(0)..(x.1 - before + stroke - 1).min(w) {
+                line[(ty * w + tx) as usize] = true;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let beside = |ny: i32| ((x - stroke).max(0)..=(x + stroke).min(w - 1)).any(|nx| line[(ny * w + nx) as usize]);
+            if line[i] {
+                out[i * 4..][..4].copy_from_slice(&[0, 0, 0, 255]);
+            } else if out[i * 4 + 3] == 0 && ((y - stroke).max(0)..=(y + stroke).min(h - 1)).any(beside) {
+                out[i * 4..][..4].copy_from_slice(&[255; 4]);
+            }
+        }
+    }
+    out
+}
+
+/// How wide to draw one-pixel lines into a picture of `from` pixels about to be made `to` pixels
+/// long, so that about one pixel of them is left.
+pub fn stroke_for(from: u32, to: u32) -> u32 {
+    ((from as f32 / to.max(1) as f32 - 0.25).ceil() as u32).clamp(1, 4)
+}
+
 /// Draws a straight-alpha BGRA pointer image (`shape_w` pixels wide) over `region`, a `rw`×`rh`
 /// BGRA patch of the screen whose top-left is the shape's pixel (`ox`, `oy`).
 pub fn blend_pointer(region: &mut [u8], (rw, rh): (u32, u32), shape: &[u8], shape_w: u32, (ox, oy): (u32, u32)) {
@@ -209,5 +300,57 @@ mod tests {
         let mut region = solid(1, 1, [100, 100, 100, 255]);
         blend_pointer(&mut region, (1, 1), &shape, 2, (0, 1));
         assert_eq!(region, [178, 178, 178, 255]);
+    }
+    /// The text pointer every Windows PC starts out with (IDC_IBEAM, 32×32): all of it inverts.
+    fn ibeam() -> Vec<bool> {
+        let mut v = vec![false; 32 * 32];
+        for x in [7, 8, 9, 11, 12, 13] {
+            v[2 * 32 + x] = true;
+            v[17 * 32 + x] = true;
+        }
+        (3..17).for_each(|y| v[y * 32 + 10] = true);
+        v
+    }
+
+    #[test]
+    fn the_text_pointer_keeps_its_line_at_every_size() {
+        for size in 8..=64u32 {
+            let px = pointer_image(&[0; 32 * 32 * 4], &ibeam(), (32, 32), (size, size), 1);
+            let at = |x: u32, y: u32| &px[((y * size + x) * 4) as usize..][..4];
+            // Halfway down there is only the line: white, black, white, the rest see-through.
+            let row: Vec<u32> = (0..size).filter(|&x| at(x, size * 10 / 32)[3] != 0).collect();
+            let dark: Vec<u32> = row.iter().copied().filter(|&x| at(x, size * 10 / 32) == [0, 0, 0, 255]).collect();
+            assert!(!dark.is_empty() && dark.len() as u32 <= size.div_ceil(32), "size {size}: {dark:?}");
+            assert_eq!(row.len(), dark.len() + 2, "size {size}: the outline");
+        }
+    }
+
+    #[test]
+    fn a_stroke_is_as_wide_as_asked() {
+        for stroke in 1..=4 {
+            let px = pointer_image(&[0; 32 * 32 * 4], &ibeam(), (32, 32), (32, 32), stroke);
+            let row: Vec<u8> = (0..32).map(|x| px[(10 * 32 + x) * 4 + 3] & !px[(10 * 32 + x) * 4]).collect();
+            assert_eq!(row.iter().filter(|&&v| v == 255).count(), stroke as usize);
+            assert!(row[10] == 255, "still where the pointer points");
+        }
+    }
+
+    #[test]
+    fn lines_are_drawn_wider_into_a_picture_made_smaller() {
+        let widths = [(1920, 1920), (1920, 1728), (2560, 1920), (3840, 2560), (3840, 1920), (3840, 1280), (1920, 0)];
+        assert_eq!(widths.map(|(from, to)| stroke_for(from, to)), [1, 1, 2, 2, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_picture_made_smaller_averages_and_keeps_its_colour() {
+        // Opaque red beside transparent green: half as opaque, still red.
+        let src = [0, 0, 255, 255, 0, 255, 0, 0];
+        assert_eq!(resize_bgra(&src, (2, 1), (1, 1)), [0, 0, 255, 128]);
+        // A white line one pixel wide among nine is fainter at a third, not gone.
+        let mut src = vec![0u8; 9 * 4];
+        src[4 * 4..][..4].copy_from_slice(&[255; 4]);
+        let out = resize_bgra(&src, (9, 1), (3, 1));
+        assert_eq!(out, [0, 0, 0, 0, 255, 255, 255, 85, 0, 0, 0, 0]);
+        assert_eq!(resize_bgra(&[1, 2, 3, 255], (1, 1), (2, 2)), [1, 2, 3, 255].repeat(4));
     }
 }

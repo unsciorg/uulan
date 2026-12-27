@@ -15,6 +15,7 @@ mod update;
 mod view;
 
 use gpui_kit::*;
+use uulan_core::second_screen::{Peer, Side};
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +74,7 @@ pub struct Permission {
     /// Windows' system service is optional (only for the lock screen and UAC prompts).
     pub required: bool,
     /// Shown while not granted: what doesn't work without it.
-    pub hint: &'static str,
+    pub hint: std::borrow::Cow<'static, str>,
     /// The button that fixes it ("打开系统设置").
     pub action: &'static str,
     /// Shown once granted ("已允许").
@@ -95,15 +96,31 @@ pub struct PermissionWarning {
 
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
-    /// Starts listening. `on_status` receives the current viewer ("ip · size · display") or None,
-    /// from any thread.
-    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()>;
+    /// Starts listening. `on_status` receives the current viewer or None, from any thread.
+    fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<Peer>) + Send + Sync>) -> anyhow::Result<()>;
     /// Stops listening and ends the current session.
     fn stop(&self);
     /// Ends the current session but keeps listening.
     fn disconnect(&self);
     /// Takes effect for the next connection.
     fn set_password(&self, password: &str);
+    /// 允许网页控制: whether a browser can control this computer too. Takes effect while the host is
+    /// started; to be said after each `start`. The page's port while it is on. Err: what to tell
+    /// the user.
+    fn set_web(&self, _on: bool) -> Result<Option<u16>, String> {
+        Ok(None)
+    }
+    /// Whether this build has it.
+    fn has_web(&self) -> bool {
+        false
+    }
+    /// Moves the second screen this computer has now to that side of its main display.
+    fn move_second_screen(&self, side: Side);
+    /// Whether another device can be this computer's second screen: what is missing, and the
+    /// button that puts it right (`open_permission_settings(index)`), if there is one.
+    fn second_screen_missing(&self) -> Option<(String, Option<usize>)> {
+        None
+    }
     /// Permissions the host needs and whether they are granted (empty: none needed).
     fn permissions(&self) -> Vec<Permission> {
         Vec::new()
@@ -120,6 +137,12 @@ pub trait HostBackend: Send + Sync {
     fn set_autostart(&self, _on: bool) -> Result<(), String> {
         Err("这里不支持开机启动".into())
     }
+
+    /// Whether the system just started the app for 开机启动 (asked while it launches): like
+    /// `Launch::background`, for a system that can't pass that on the command line.
+    fn started_at_login(&self) -> bool {
+        false
+    }
 }
 
 /// How the app starts.
@@ -134,7 +157,10 @@ pub struct Launch {
     pub on_ready: Option<Box<dyn FnOnce(MsgSender)>>,
 }
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Monitor, ScreenShare, Sun, Moon, SunMoon]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [Monitor, ScreenShare, Sun, Moon, SunMoon, MonitorSmartphone, TabletSmartphone, Keyboard, MousePointer]
+);
 
 /// The component icons plus the few extra Lucide icons this UI uses.
 pub struct AppAssets;
@@ -171,7 +197,7 @@ pub fn run(platform: Platform, mut launch: Launch) {
     app.run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
-        let background = launch.background;
+        let background = launch.background || platform.host.as_ref().is_some_and(|h| h.started_at_login());
         let on_ready = launch.on_ready.take();
         let state = cx.new(|cx| AppState::new(platform, cx));
         let appearance = state.read(cx).cfg.ui.appearance;
@@ -197,3 +223,25 @@ pub fn run(platform: Platform, mut launch: Launch) {
 struct StateGlobal(Entity<AppState>);
 
 impl Global for StateGlobal {}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppAssets, AssetSource as _};
+
+    /// An icon that isn't in `AppAssets` is drawn as nothing: a button nobody sees.
+    #[test]
+    fn every_icon_the_ui_uses_is_embedded() {
+        let names = concat!(include_str!("view.rs"), include_str!("view/screen.rs")).split("IconName::").skip(1).filter_map(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+        for name in names {
+            let mut path = String::from("icons/");
+            for (i, c) in name.chars().enumerate() {
+                if c.is_uppercase() && i > 0 {
+                    path.push('-');
+                }
+                path.push(c.to_ascii_lowercase());
+            }
+            path.push_str(".svg");
+            assert!(AppAssets.load(&path).is_ok_and(|icon| icon.is_some()), "IconName::{name} ({path}) is not embedded");
+        }
+    }
+}

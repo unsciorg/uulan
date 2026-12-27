@@ -13,7 +13,8 @@ final class CursorMonitor {
     private let lock = NSLock()
     private var stopped = false
 
-    /// `scale` = stream pixels per display point, so the cursor matches the video.
+    /// `scale` = cursor pixels per display point: the stream's, so that it matches the video, or more
+    /// for a viewer that wants it in full detail.
     init(scale: Double, send: @escaping (_ type: UInt8, _ payload: [UInt8]) -> Void) {
         self.scale = scale
         self.send = send
@@ -25,7 +26,7 @@ final class CursorMonitor {
         return (stopped, scale)
     }
 
-    /// Updates stream pixels per display point after a stream resize and pushes a re-scaled cursor.
+    /// Updates the scale after a stream resize and pushes a re-scaled cursor.
     func updateScale(_ newScale: Double) {
         guard newScale.isFinite, newScale > 0 else { return }
         lock.lock()
@@ -63,11 +64,14 @@ final class CursorMonitor {
         guard let cursor = NSCursor.currentSystem else { return }
         let image = cursor.image
         let size = image.size
-        guard size.width > 0, size.height > 0,
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-
-        let w = max(8, min(128, Int((size.width * scale).rounded())))
-        let h = max(8, min(128, Int((size.height * scale).rounded())))
+        guard size.width > 0, size.height > 0 else { return }
+        // At most 64 points, as large as Windows viewers can show it at 200 %.
+        let limit = max(128, Int(64 * scale))
+        let w = max(8, min(limit, Int((size.width * scale).rounded())))
+        let h = max(8, min(limit, Int((size.height * scale).rounded())))
+        // The system's pointers come in several sizes: the one made for this.
+        var rect = CGRect(x: 0, y: 0, width: w, height: h)
+        guard let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         let drawn: Bool = pixels.withUnsafeMutableBytes { buf in

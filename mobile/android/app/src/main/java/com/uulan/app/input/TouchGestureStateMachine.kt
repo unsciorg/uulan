@@ -13,11 +13,12 @@ import kotlin.math.min
  *   single-finger tap = left click; long-press (hold still for [LONG_PRESS_MS]) or
  *   double-tap-and-hold = left-button drag;
  *   two-finger tap = right click; three-finger tap = middle click;
- *   two-finger swipe = vertical/horizontal scroll; two-finger pinch = 1x..4x zoom & pan.
+ *   two-finger swipe = vertical/horizontal scroll; two-finger pinch = zoom & pan.
  * - **Direct touch mode**: single-finger tap = left click at finger location;
  *   single-finger drag = left-button drag (or pans picture when zoomed > 1x);
  *   long-press = right click (or drag after hold when zoomed);
  *   two-finger pinch/drag = zoom & pan; two-finger swipe = scroll.
+ * - **Only watching** ([viewOnly]): one finger pans a zoomed picture, two zoom it; nothing else happens.
  */
 class TouchGestureStateMachine(
     private val layout: PictureLayout,
@@ -38,6 +39,7 @@ class TouchGestureStateMachine(
     var sensitivity: Float = 1.0f
     var naturalScroll: Boolean = true
     var relativeMode: Boolean = false
+    var viewOnly: Boolean = false
 
     var pointerX: Float = 0.5f
     var pointerY: Float = 0.5f
@@ -90,8 +92,9 @@ class TouchGestureStateMachine(
         held = false
         longPressFired = false
         twoFingerIntent = TwoFingerIntent.Undecided
-        panTouch = mode == TouchMode.Direct && !relativeMode && layout.movable()
+        panTouch = pansWithOneFinger()
 
+        if (viewOnly) return
         if (mode == TouchMode.Trackpad && uptimeMs - lastTapTime < DOUBLE_TAP_MS) {
             dragging = true
             setLeftDown(true, pointerX, pointerY)
@@ -102,6 +105,9 @@ class TouchGestureStateMachine(
             sink.movePointer(rx, ry)
         }
     }
+
+    private fun pansWithOneFinger(): Boolean =
+        layout.movable() && (viewOnly || (mode == TouchMode.Direct && !relativeMode))
 
     fun onPointerDown(
         pointerCount: Int,
@@ -136,7 +142,7 @@ class TouchGestureStateMachine(
     }
 
     fun onLongPress() {
-        if (moved || fingers != 1 || longPressFired) return
+        if (viewOnly || moved || fingers != 1 || longPressFired) return
         longPressFired = true
         sink.onHaptic()
         if (panTouch) {
@@ -166,6 +172,7 @@ class TouchGestureStateMachine(
                     lastX = downX
                     lastY = downY
                 }
+                viewOnly -> Unit
                 panTouch && held -> {
                     val (rx, ry) = layout.toRemote(downX, downY)
                     pointerX = rx
@@ -187,6 +194,7 @@ class TouchGestureStateMachine(
                     layout.clampPan()
                     sink.onLayoutChanged()
                 }
+                viewOnly -> Unit
                 relativeMode -> {
                     val scale = sensitivity / max(1f, density) * COUNTS_PER_DP
                     sendDelta((x - lastX) * scale, (y - lastY) * scale)
@@ -237,7 +245,7 @@ class TouchGestureStateMachine(
                     pinchAnchorPanY = layout.panY
                 }
                 centerMove >= minScrollPx && spreadDelta < centerMove * 0.65f -> {
-                    if (layout.zoom > 1.01f) {
+                    if (layout.zoom > 1.01f || viewOnly) {
                         twoFingerIntent = TwoFingerIntent.Pinch
                         pinchAnchorSpread = spread
                         pinchAnchorZoom = layout.zoom
@@ -256,7 +264,7 @@ class TouchGestureStateMachine(
             TwoFingerIntent.Pinch -> {
                 moved = true
                 val anchorRatio = spread / max(1f, pinchAnchorSpread)
-                layout.zoom = (pinchAnchorZoom * anchorRatio).coerceIn(PictureLayout.MIN_ZOOM, PictureLayout.MAX_ZOOM)
+                layout.zoom = pinchAnchorZoom * anchorRatio
                 layout.panX = pinchAnchorPanX + (cx - pinchAnchorX)
                 layout.panY = pinchAnchorPanY + (cy - pinchAnchorY)
                 layout.clampPan()
@@ -301,13 +309,15 @@ class TouchGestureStateMachine(
             downX = stayX
             downY = stayY
             lastTime = uptimeMs
-            panTouch = mode == TouchMode.Direct && !relativeMode && layout.movable()
+            panTouch = pansWithOneFinger()
         }
     }
 
     fun onUp(x: Float, y: Float, uptimeMs: Long, isCancel: Boolean) {
         val quick = uptimeMs - downTime < MULTI_FINGER_TAP_MS
-        if (!isCancel && maxFingers == 3 && quick && !moved) {
+        if (viewOnly) {
+            // Nothing to click.
+        } else if (!isCancel && maxFingers == 3 && quick && !moved) {
             clickButton(UulanNative.BUTTON_MIDDLE, pointerX, pointerY)
         } else if (!isCancel && maxFingers == 2 && quick && !moved) {
             clickButton(UulanNative.BUTTON_RIGHT, pointerX, pointerY)

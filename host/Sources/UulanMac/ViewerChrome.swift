@@ -4,9 +4,10 @@ import UulanAppleCore
 
 // Native AppKit in-session chrome for the Mac viewer (UI_SPEC.md):
 // - ViewerUIModel: shared in UulanAppleCore (parsed JSON from crates/core/src/session_ui.rs).
-// - ViewerMenuBuilder: builds native NSMenu for Full / Quality / Keys without double shortcuts.
+// - ViewerMenuBuilder: builds the native NSMenu of 控制中心 and of each category in it.
 // - ViewerToolbarController: compact titlebar NSToolbar (.unifiedCompact) for windowed mode.
-// - EdgeChromeView: fullscreen floating button near the top edge (draggable along it), opens the menu.
+// - EdgeChromeView: fullscreen floating button at an edge of the screen, opens 控制中心.
+// - StatsPanelView: fullscreen statistics, translucent, bottom right, click-through.
 // - ToastView: centered click-through translucent status toast.
 
 // MARK: - AppKit Icon Helpers
@@ -22,6 +23,9 @@ extension ViewerChromeStyle {
     static func menuImage(_ icon: String?) -> NSImage? {
         guard let icon, let name = menuSymbol(icon) else { return nil }
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        if icon == "disconnect" {
+            return img?.withSymbolConfiguration(.init(paletteColors: [.systemRed]))
+        }
         img?.isTemplate = true
         return img
     }
@@ -46,6 +50,8 @@ enum ViewerMenuBuilder {
             switch entry {
             case .separator:
                 menu.addItem(.separator())
+            case let .header(title):
+                menu.addItem(.sectionHeader(title: title))
             case let .sub(label, icon, items):
                 let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
                 item.image = ViewerChromeStyle.menuImage(icon)
@@ -92,6 +98,10 @@ enum ViewerMenuBuilder {
                         ]
                     ))
                     item.attributedTitle = attr
+                }
+                if icon == "disconnect" {
+                    item.attributedTitle = NSAttributedString(
+                        string: label, attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.systemRed])
                 }
                 menu.addItem(item)
             }
@@ -322,7 +332,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
     private static let toolbarId = NSToolbar.Identifier("uulan.viewer.toolbar")
     private static let statsItemId = NSToolbarItem.Identifier("uulan.viewer.stats")
     private static let displaysItemId = NSToolbarItem.Identifier("uulan.viewer.displays")
-    private static let defaultTools = ["quality", "keys", "files", "audio", "stats", "fullscreen", "more"]
+    private static let defaultTools = ["quality", "security", "devices", "tools", "audio", "fullscreen", "center"]
 
     let toolbar: NSToolbar
     private let statsField: NSTextField
@@ -355,8 +365,8 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
 
         // Pre-populate default toolbar buttons so the titlebar looks populated immediately.
         let placeholders: [(String, String)] = [
-            ("quality", "画质"), ("keys", "按键"), ("files", "文件"),
-            ("audio", "声音"), ("stats", "统计"), ("fullscreen", "全屏"), ("more", "更多"),
+            ("quality", "画质"), ("security", "安全"), ("devices", "外设"), ("tools", "工具"),
+            ("audio", "声音"), ("fullscreen", "全屏"), ("center", "控制中心"),
         ]
         for (name, label) in placeholders {
             let b = makeButton(name: name, label: label)
@@ -455,6 +465,8 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.view = statsField
             item.isNavigational = true
+            // A narrow window: the statistics make room first, the way to everything else stays.
+            item.visibilityPriority = .low
             return item
         }
         let prefix = "uulan.viewer.tool."
@@ -465,6 +477,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
         item.view = btn
         item.label = btn.title
         item.toolTip = btn.title
+        if name == "center" || name == "fullscreen" { item.visibilityPriority = .high }
         return item
     }
 }
@@ -472,48 +485,71 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
 // MARK: - Fullscreen Floating Button
 
 /// In-window subview hosted inside ViewerView so clicking it never steals keyboard focus.
-/// Fullscreen: a small floating button near the top of the screen (draggable along it) that opens
-/// the session menu, which ends with 退出全屏 and 断开连接 (UI_SPEC 全屏). With stats on, the stats
-/// text sits in it, left of the icon.
+/// Fullscreen: a small button at an edge of the screen that opens 控制中心 (UI_SPEC 全屏). Left alone
+/// it slides behind the edge but for a lip with a grip; it can be dragged to any edge. White with a
+/// soft shadow whatever the system's theme: found on any picture. (Windows: fab.rs.)
 final class EdgeChromeView: NSView {
-    private static let size: CGFloat = 30
-    private static let topGap: CGFloat = 6
-    private static let accent = NSColor(red: 0.38, green: 0.80, blue: 1.0, alpha: 1.0)
+    /// With the room around the button, for its shadow and the gap to the edge.
+    static let size = ViewerEdge.body + 2 * ViewerEdge.margin
+    private static let accent = NSColor(red: 0.0, green: 0.40, blue: 0.75, alpha: 1.0)
+    private static let slideTime: TimeInterval = 0.16
+    /// Shown in full this long when it comes up, and after the pointer has left it.
+    private static let firstShown: TimeInterval = 4
+    private static let afterLeave: TimeInterval = 0.9
 
-    private(set) var edgePos: CGFloat = 0.5
-    private var showStats = false
-    private var statsText = ""
+    private(set) var edge = ViewerEdge.top
+    private var edgePos: CGFloat = 0.5
+    private var out = true
+    private var tuckTimer: Timer?
     private var menuOpen = false { didSet { updateLook() } }
     private var hovered = false { didSet { updateLook() } }
     private var pressed = false { didSet { updateLook() } }
     private var trackingAreaRef: NSTrackingArea?
 
-    private let statsLabel = NSTextField(labelWithString: "")
+    private let body = NSView()
     private let icon = NSImageView()
-    private var dragStartScreenX: CGFloat = 0
-    private var dragStartFrameX: CGFloat = 0
-    private var didDrag = false
+    private let grip = NSView()
+    private var pressAt = NSPoint.zero
+    private var pressOrigin = NSPoint.zero
+    private var dragging = false
 
     var onMenu: ((String, NSView) -> Void)?
-    var onEdgePosChanged: ((CGFloat) -> Void)?
+    /// Dropped at an edge, and where along it.
+    var onMoved: ((ViewerEdge, CGFloat) -> Void)?
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.size, height: Self.size))
         wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.borderWidth = 1
-        statsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        statsLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
-        statsLabel.lineBreakMode = .byTruncatingTail
-        icon.image = ViewerChromeStyle.symbolImage("line.3.horizontal", pointSize: 13, weight: .semibold)
+        body.frame = bounds.insetBy(dx: ViewerEdge.margin, dy: ViewerEdge.margin)
+        body.wantsLayer = true
+        if let l = body.layer {
+            l.cornerRadius = 11
+            l.cornerCurve = .continuous
+            l.borderWidth = 0.5
+            l.borderColor = NSColor(white: 0, alpha: 0.22).cgColor
+            l.shadowColor = NSColor.black.cgColor
+            l.shadowOpacity = 0.34
+            l.shadowRadius = 3.5
+            l.shadowOffset = CGSize(width: 0, height: -1)
+            l.shadowPath = CGPath(roundedRect: body.bounds, cornerWidth: 11, cornerHeight: 11, transform: nil)
+        }
+        addSubview(body)
+        icon.image = ViewerChromeStyle.symbolImage(ViewerChromeStyle.symbolName(for: "center", active: false), pointSize: 15, weight: .medium)
         icon.imageScaling = .scaleNone
-        addSubview(statsLabel)
-        addSubview(icon)
-        toolTip = "菜单（⌃⌥⇧O）"
+        icon.frame = body.bounds
+        body.addSubview(icon)
+        grip.wantsLayer = true
+        grip.layer?.cornerRadius = 1.25
+        grip.layer?.backgroundColor = NSColor(red: 0.59, green: 0.60, blue: 0.63, alpha: 1).cgColor
+        grip.alphaValue = 0
+        body.addSubview(grip)
+        toolTip = "控制中心（⌃⌥⇧O），可以拖到屏幕的任意一边"
         updateLook()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit { tuckTimer?.invalidate() }
 
     override var acceptsFirstResponder: Bool { false }
 
@@ -522,73 +558,121 @@ final class EdgeChromeView: NSView {
     }
 
     private func updateLook() {
-        let bg: NSColor
-        if pressed {
-            bg = NSColor(white: 0.27, alpha: 0.95)
-        } else if hovered || menuOpen {
-            bg = NSColor(white: 0.21, alpha: 0.95)
-        } else {
-            bg = NSColor(white: 0.12, alpha: 0.90)
+        let bg: CGFloat = pressed ? 0.90 : hovered && !menuOpen ? 0.957 : 1
+        body.layer?.backgroundColor = NSColor(white: bg, alpha: 0.97).cgColor
+        icon.contentTintColor = menuOpen ? Self.accent : NSColor(white: 0.13, alpha: 1)
+    }
+
+    /// Tucked away it is a clean lip with a grip in its middle, not half an icon.
+    private func showOut(_ out: Bool, animated: Bool) {
+        let b = body.bounds, off = ViewerEdge.lip / 2 - 1.25
+        switch edge {
+        case .top: grip.frame = NSRect(x: b.midX - 7, y: off, width: 14, height: 2.5)
+        case .bottom: grip.frame = NSRect(x: b.midX - 7, y: b.maxY - off - 2.5, width: 14, height: 2.5)
+        case .left: grip.frame = NSRect(x: b.maxX - off - 2.5, y: b.midY - 7, width: 2.5, height: 14)
+        case .right: grip.frame = NSRect(x: off, y: b.midY - 7, width: 2.5, height: 14)
         }
-        layer?.backgroundColor = bg.cgColor
-        layer?.borderColor = (menuOpen ? Self.accent : NSColor(white: 1.0, alpha: 0.22)).cgColor
-        icon.contentTintColor = menuOpen ? Self.accent : NSColor(white: 0.95, alpha: 1.0)
+        (animated ? icon.animator() : icon).alphaValue = out ? 1 : 0
+        (animated ? grip.animator() : grip).alphaValue = out ? 0 : 1
     }
 
-    func update(model: ViewerUIModel, statsText: String) {
-        showStats = model.showStats
-        edgePos = max(0.0, min(1.0, model.edgePos))
-        self.statsText = statsText
+    /// To its place at the edge.
+    private func glide() {
+        guard let at = restingOrigin else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Self.slideTime
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            animator().setFrameOrigin(at)
+            showOut(out, animated: true)
+        }
+    }
+
+    /// `p` (in the superview) is on the button, or in the gap between it and its edge: a pointer
+    /// pushed against the edge is on it.
+    func covers(_ p: NSPoint) -> Bool {
+        guard !isHidden else { return false }
+        var r = frame.insetBy(dx: ViewerEdge.margin, dy: ViewerEdge.margin)
+        switch edge {
+        case .top: r.size.height += ViewerEdge.margin
+        case .bottom: r.origin.y -= ViewerEdge.margin; r.size.height += ViewerEdge.margin
+        case .left: r.origin.x -= ViewerEdge.margin; r.size.width += ViewerEdge.margin
+        case .right: r.size.width += ViewerEdge.margin
+        }
+        return r.contains(p)
+    }
+
+    func update(edge: ViewerEdge, pos: CGFloat) {
+        guard edge != self.edge || pos != edgePos else { return }
+        self.edge = edge
+        edgePos = pos
         layoutInSuperview()
     }
 
-    func updateStats(_ text: String, showStats: Bool) {
-        statsText = text
-        self.showStats = showStats
-        layoutInSuperview()
+    /// Fullscreen begins or ends (or the button is switched on or off).
+    func setShown(_ shown: Bool) {
+        guard shown == isHidden else { return }
+        isHidden = !shown
+        tuckTimer?.invalidate()
+        hovered = false
+        if shown {
+            // All of it for a moment, so that one sees where it is.
+            out = true
+            layoutInSuperview()
+            tuckIn(after: Self.firstShown)
+        }
     }
 
     /// The menu opened from this button is up (drawn lit) or closed.
     func setMenuOpen(_ open: Bool) {
         menuOpen = open
-        if open { hovered = false }
+        if open {
+            hovered = false
+            out = true
+            layoutInSuperview()
+        } else {
+            tuckIn(after: Self.afterLeave)
+        }
+    }
+
+    private func tuckIn(after seconds: TimeInterval) {
+        tuckTimer?.invalidate()
+        tuckTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self, !self.isHidden else { return }
+            if self.menuOpen || self.pressed || self.dragging || self.pointerInside {
+                self.tuckIn(after: Self.afterLeave)
+            } else {
+                self.hovered = false
+                self.slide(out: false)
+            }
+        }
+    }
+
+    private var pointerInside: Bool {
+        guard let window, window.isKeyWindow else { return false }
+        return bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    private func slide(out: Bool) {
+        guard out != self.out else { return }
+        self.out = out
+        glide()
+    }
+
+    private var restingOrigin: NSPoint? {
+        guard let area = superview?.bounds.size, area.width > 0, area.height > 0 else { return nil }
+        return edge.origin(pos: edgePos, size: Self.size, out: out ? 1 : 0, in: area)
     }
 
     func layoutInSuperview() {
-        guard let parent = superview else { return }
-        let pw = parent.bounds.width
-        let ph = parent.bounds.height
-        guard pw > 0, ph > 0 else { return }
-        let h = Self.size
-        var x: CGFloat = 0
-        if showStats && !statsText.isEmpty {
-            statsLabel.stringValue = statsText
-            statsLabel.sizeToFit()
-            let tw = min(ceil(statsLabel.frame.width), max(0, pw - 120))
-            let th = ceil(statsLabel.frame.height)
-            statsLabel.frame = NSRect(x: 11, y: ((h - th) / 2).rounded(), width: tw, height: th)
-            statsLabel.isHidden = false
-            x = 11 + tw + 2
-        } else {
-            statsLabel.isHidden = true
-        }
-        icon.frame = NSRect(x: x, y: 0, width: h, height: h)
-        let w = x + h
-        let fx = Self.left(center: edgePos * pw, width: w, in: pw)
-        frame = NSRect(x: fx.rounded(), y: ph - Self.topGap - h, width: w, height: h)
+        guard !dragging, let at = restingOrigin else { return }
+        setFrameOrigin(at)
+        showOut(out, animated: false)
         window?.invalidateCursorRects(for: self)
     }
 
-    /// `edge_pos` is where the button's center sits, as a fraction of the screen width (same as
-    /// Windows); the button is kept on screen.
-    private static func left(center: CGFloat, width w: CGFloat, in pw: CGFloat) -> CGFloat {
-        min(max(0, pw - w), max(0, center - w / 2))
-    }
-
-    /// One control: the label and the icon don't take the click.
+    /// One control: the icon doesn't take the click.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if !isHidden, frame.contains(point) { return self }
-        return super.hitTest(point)
+        covers(point) ? self : nil
     }
 
     override func updateTrackingAreas() {
@@ -599,8 +683,16 @@ final class EdgeChromeView: NSView {
         super.updateTrackingAreas()
     }
 
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        slide(out: true)
+        tuckIn(after: Self.afterLeave)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        tuckIn(after: Self.afterLeave)
+    }
 
     // Absorb all mouse/scroll events over the button so nothing bubbles up to ViewerView -> remote host.
     override func mouseMoved(with event: NSEvent) {}
@@ -613,35 +705,99 @@ final class EdgeChromeView: NSView {
     override func scrollWheel(with event: NSEvent) {}
 
     override func mouseDown(with event: NSEvent) {
-        dragStartScreenX = NSEvent.mouseLocation.x
-        dragStartFrameX = frame.minX
-        didDrag = false
+        pressAt = event.locationInWindow
+        pressOrigin = frame.origin
+        dragging = false
         pressed = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let parent = superview else { return }
-        let dx = NSEvent.mouseLocation.x - dragStartScreenX
-        if abs(dx) > 4 { didDrag = true }
-        guard didDrag else { return }
-        pressed = false
-        let pw = max(1, parent.bounds.width)
-        let x = Self.left(center: dragStartFrameX + dx + frame.width / 2, width: frame.width, in: pw)
-        edgePos = max(0.0, min(1.0, (x + frame.width / 2) / pw))
-        layoutInSuperview()
+        guard let area = superview?.bounds.size else { return }
+        let dx = event.locationInWindow.x - pressAt.x, dy = event.locationInWindow.y - pressAt.y
+        if !dragging {
+            guard max(abs(dx), abs(dy)) > 4 else { return }
+            dragging = true
+            pressed = false
+            out = true
+            showOut(true, animated: false)
+        }
+        setFrameOrigin(NSPoint(
+            x: min(max(0, pressOrigin.x + dx), area.width - Self.size),
+            y: min(max(0, pressOrigin.y + dy), area.height - Self.size)))
     }
 
     override func mouseUp(with event: NSEvent) {
         let wasPressed = pressed
         pressed = false
-        if didDrag {
-            didDrag = false
-            onEdgePosChanged?(edgePos)
+        if dragging, let area = superview?.bounds.size {
+            dragging = false
+            (edge, edgePos) = ViewerEdge.dock(NSPoint(x: frame.midX, y: frame.midY), in: area)
+            glide()
+            tuckIn(after: Self.afterLeave)
+            onMoved?(edge, edgePos)
             return
         }
-        let p = convert(event.locationInWindow, from: nil)
-        if wasPressed && bounds.contains(p) {
+        if wasPressed && bounds.contains(convert(event.locationInWindow, from: nil)) {
             onMenu?("full", self)
+        }
+    }
+}
+
+// MARK: - Fullscreen Statistics Panel
+
+/// Bottom right of the picture, translucent; clicks go through it to the remote computer.
+final class StatsPanelView: NSView {
+    private static let pad = NSSize(width: 14, height: 10)
+    private static let line: CGFloat = 19
+    private static let columnGap: CGFloat = 16
+    /// Above the host's taskbar, or its Dock's lower half.
+    private static let margin = NSSize(width: 16, height: 64)
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private static let nameLook: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(white: 1, alpha: 0.66)]
+    private static let valueLook: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+
+    private var rows: [(String, String)] = []
+    private var width: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.09, alpha: 0.72).cgColor
+        layer?.cornerRadius = 12
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(_ rows: [(String, String)], shown: Bool) {
+        isHidden = !shown || rows.isEmpty
+        guard !isHidden else { return }
+        self.rows = rows
+        func widest(_ texts: [String], _ look: [NSAttributedString.Key: Any]) -> CGFloat {
+            texts.map { ceil(($0 as NSString).size(withAttributes: look).width) }.max() ?? 0
+        }
+        // It only grows: a digit more or less doesn't make it jump about.
+        width = max(width, widest(rows.map(\.0), Self.nameLook) + widest(rows.map(\.1), Self.valueLook) + Self.columnGap + 2 * Self.pad.width)
+        layoutInSuperview()
+        needsDisplay = true
+    }
+
+    func layoutInSuperview() {
+        guard !isHidden, let area = superview?.bounds else { return }
+        let h = CGFloat(rows.count) * Self.line + 2 * Self.pad.height
+        frame = NSRect(x: area.width - width - Self.margin.width, y: Self.margin.height, width: width, height: h)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for (k, row) in rows.enumerated() {
+            let value = row.1 as NSString
+            let size = value.size(withAttributes: Self.valueLook)
+            let y = Self.pad.height + CGFloat(k) * Self.line + ((Self.line - size.height) / 2).rounded()
+            (row.0 as NSString).draw(at: NSPoint(x: Self.pad.width, y: y), withAttributes: Self.nameLook)
+            value.draw(at: NSPoint(x: bounds.width - Self.pad.width - ceil(size.width), y: y), withAttributes: Self.valueLook)
         }
     }
 }

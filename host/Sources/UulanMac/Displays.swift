@@ -28,7 +28,7 @@ struct DisplayInfo {
         var list = ids.map { id -> DisplayInfo in
             let (w, h) = displayPixelSize(id)
             return DisplayInfo(id: id, pixelWidth: w, pixelHeight: h, isMain: CGDisplayIsMain(id) != 0,
-                               name: names[id] ?? (VirtualScreen.spec(of: id) != nil ? "uulan 虚拟屏幕" : "Display \(id)"))
+                               name: names[id] ?? VirtualScreen.spec(of: id)?.name ?? "Display \(id)")
         }
         list.sort { a, b in a.isMain && !b.isMain }
         return list

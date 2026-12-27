@@ -1,6 +1,6 @@
 [package]
 name = "uulan-ui"
-version = "0.5.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -8,7 +8,7 @@ publish = false
 description = "uulan main window, settings and tray (GPUI), shared by macOS and Windows"
 
 [dependencies]
-uulan-core = { path = "../core" }
+uulan-core = { path = "../core", features = ["pictures"] }
 anyhow = "1"
 # 导出日志: local time for the file name, and the zip (both already in the tree through GPUI).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -25,6 +25,9 @@ tray-icon = { version = "0.28", default-features = false }
 version = "0.25"
 default-features = false
 features = ["png", "jpeg", "bmp", "gif", "tiff"]
+
+[dev-dependencies]
+moxcms = "0.8"
 
 [features]
 # Offscreen screenshots of the UI (macOS Metal) for development: `cargo run -p uulan-ui --features preview --bin ui-preview`.

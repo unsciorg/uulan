@@ -40,6 +40,8 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>连接时，uulan 需要采集这台 Mac 的系统声音，才能在控制端播放。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>uulan 要在局域网里查找其他电脑、连接它们，并接受它们的连接。</string>
 </dict>

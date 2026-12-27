@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 data class CodecEntry(
     val name: String,
@@ -234,6 +235,22 @@ object DeviceCodecs {
             )
         }
     }
+
+    /** Whether a hardware decoder here says it keeps up with this size at this frame rate. */
+    fun decodesInTime(mime: String, width: Int, height: Int, fps: Int): Boolean =
+        hardwareVideo(mime).any { v ->
+            runCatching { v.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false)
+        }
+
+    private val hardwareVideoByMime = ConcurrentHashMap<String, List<MediaCodecInfo.VideoCapabilities>>()
+
+    private fun hardwareVideo(mime: String): List<MediaCodecInfo.VideoCapabilities> =
+        hardwareVideoByMime.getOrPut(mime) {
+            val names = Decoders.hardwareList(entries(mime, 1920, 1080)).map { it.name }
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                .filter { !it.isEncoder && it.name in names }
+                .mapNotNull { runCatching { it.getCapabilitiesForType(mime).videoCapabilities }.getOrNull() }
+        }
 
     fun chain(mime: String, width: Int, height: Int): List<String> =
         Decoders.chain(entries(mime, width, height))

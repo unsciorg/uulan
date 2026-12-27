@@ -1,16 +1,25 @@
 //! The host's listening side, written once: TCP control port, UDP media port, LAN discovery,
 //! and one viewer session at a time (a new one replaces the old).
 
-use crate::platform::{DisplayRequest, Host};
-use crate::session::{self, Session};
+use crate::platform::Host;
+use crate::privacy::{Left, To};
+use crate::session::{self, Over, Session};
 use crate::telemetry_log::TelemetryLog;
 use crate::udp::Udp;
 use crate::{log, reason};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uulan_core::proto::*;
+use uulan_core::second_screen::{Shown, Side};
+
+/// How long the privacy screen stays up for a viewer that is coming back.
+const COMING_BACK: Duration = Duration::from_secs(30);
+/// How long a new session waits for the one before it to let go of the displays.
+const LET_GO: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -25,6 +34,8 @@ pub struct Options {
     pub discovery: bool,
     /// Where the JSONL telemetry log goes (None: not written).
     pub telemetry_log: Option<std::path::PathBuf>,
+    /// The file that keeps where each second screen was on this computer's desktop (None: not kept).
+    pub second_screens: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -37,6 +48,7 @@ impl Default for Options {
             pace_max_mbps: crate::adapt::pace::MAX_MBPS,
             discovery: true,
             telemetry_log: None,
+            second_screens: None,
         }
     }
 }
@@ -51,9 +63,21 @@ pub struct Status {
     pub hevc: bool,
     pub display: String,
     pub audio: bool,
+    /// The viewer is this computer's second screen (副屏), not in control of it.
+    pub second_screen: Option<Shown>,
 }
 
 type StatusFn = Box<dyn Fn(Option<Status>) + Send + Sync>;
+
+/// The privacy screen between two sessions of a viewer that is coming back.
+#[derive(Default)]
+struct Held {
+    left: Option<Left>,
+    /// Counts what was held (the timer of an earlier one must not end a later one).
+    count: u64,
+    /// The last one that was let go of: putting the displays back takes seconds.
+    going: Option<Arc<Over>>,
+}
 
 pub struct Server {
     pub opts: Options,
@@ -66,6 +90,12 @@ pub struct Server {
     /// What a refused viewer is told.
     off_reason: Mutex<String>,
     current: Mutex<Option<Arc<Session>>>,
+    /// Viewers that come through a tunnel on this computer (`tunnel`): the tunnel's end of the
+    /// connection, and where the viewer is.
+    tunnels: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    /// Whether the newest session has let go of everything.
+    last: Mutex<Option<Arc<Over>>>,
+    held: Mutex<Held>,
     on_status: Mutex<Option<StatusFn>>,
     pub(crate) tlog: Option<Arc<TelemetryLog>>,
 }
@@ -89,6 +119,9 @@ impl Server {
             enabled: enabled.clone(),
             off_reason: Mutex::new(reason::host_off(who)),
             current: Mutex::new(None),
+            tunnels: Mutex::default(),
+            last: Mutex::new(None),
+            held: Mutex::default(),
             on_status: Mutex::new(None),
             tlog: opts.telemetry_log.clone().map(TelemetryLog::open),
             opts: Options { port: tcp_port, ..opts },
@@ -133,6 +166,18 @@ impl Server {
         self.opts.port
     }
 
+    /// Connections from `local`, a port of this computer, are really `viewer`'s: a web page, which can't
+    /// open them itself (the web gateway, crates/web). Until the value returned is dropped.
+    pub fn tunnel(self: &Arc<Self>, local: SocketAddr, viewer: SocketAddr) -> Tunnel {
+        self.tunnels.lock().unwrap().insert(local, viewer);
+        Tunnel { server: self.clone(), local }
+    }
+
+    /// The viewer behind a connection from `peer`, if that is a tunnel.
+    pub(crate) fn behind(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        self.tunnels.lock().unwrap().get(&peer).copied()
+    }
+
     pub(crate) fn current(&self) -> Option<Arc<Session>> {
         self.current.lock().unwrap().clone()
     }
@@ -141,18 +186,88 @@ impl Server {
         self.current.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, s))
     }
 
-    /// A session whose password checked out becomes the active one; the old viewer gets Bye.
-    pub(crate) fn activate(&self, s: &Arc<Session>) {
+    /// A session whose password checked out becomes the active one; the old viewer gets Bye. The
+    /// old session is over when this returns, and the displays are as they were before it, except
+    /// for the privacy screen that `s` goes on with (`resume`: its viewer had one on), and the
+    /// display of a second screen that is the same device's again.
+    pub(crate) fn take_over(&self, s: &Arc<Session>, resume: bool) -> Option<Left> {
+        let before = self.last.lock().unwrap().replace(s.over.clone());
         let old = self.current.lock().unwrap().replace(s.clone());
-        if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, s)) {
-            old.stop("replaced by a new connection", BYE_REPLACED);
+        if let Some(old) = old {
+            old.makes_way_for(s);
+            old.stop("replaced by a new connection", BYE_REPLACED, resume);
+        }
+        // (It may have been ending already, on another thread.)
+        if before.is_some_and(|b| !b.wait(LET_GO)) {
+            log("the session before this one is still ending: not waiting any longer");
+        }
+        if !resume {
+            self.put_back("another connection", None);
+        }
+        let (left, going) = {
+            let mut h = self.held.lock().unwrap();
+            (h.left.take(), h.going.take())
+        };
+        if let Some(l) = &left {
+            l.on.shortcut.hand_to(To::Nobody);
+        }
+        if let Some(g) = going {
+            g.wait(LET_GO);
+        }
+        left
+    }
+
+    /// A session ends whose viewer is coming back: what is on stays on for a while. (`over`: that
+    /// session's; the next one may have given up waiting for it.)
+    pub(crate) fn hold(self: &Arc<Self>, left: Left, over: &Over) {
+        let count = {
+            let mut h = self.held.lock().unwrap();
+            if over.given_up() || !self.enabled.load(Relaxed) {
+                drop(h);
+                return log("privacy screen off (nobody goes on with it)"); // `left` goes
+            }
+            h.count += 1;
+            let (server, count) = (Arc::downgrade(self), h.count);
+            // On a thread of its own: this one is the cover's, which putting back waits for.
+            left.on.shortcut.hand_to(To::Holder(Box::new(move || {
+                let server = server.clone();
+                let _ = std::thread::Builder::new().name("host-held".into()).spawn(move || {
+                    if let Some(s) = server.upgrade() {
+                        s.put_back("shortcut typed here", Some(count));
+                    }
+                });
+            })));
+            h.left = Some(left);
+            count
+        };
+        let server = Arc::downgrade(self);
+        let timer = std::thread::Builder::new().name("host-held".into()).spawn(move || {
+            std::thread::sleep(COMING_BACK);
+            if let Some(s) = server.upgrade() {
+                s.put_back("the viewer did not come back", Some(count));
+            }
+        });
+        if timer.is_err() {
+            self.put_back("no thread", Some(count));
         }
     }
 
-    pub(crate) fn release_before_display_setup(&self, req: &DisplayRequest) {
-        if let Some(old) = self.current().filter(|s| s.blocks_display_setup(req)) {
-            old.stop("replaced by a new connection", BYE_REPLACED);
-        }
+    /// The displays as they were before the privacy screen that is held, if one is (`count`: that
+    /// one only).
+    fn put_back(&self, why: &str, count: Option<u64>) {
+        let (left, gone) = {
+            let mut h = self.held.lock().unwrap();
+            if count.is_some_and(|c| c != h.count) {
+                return;
+            }
+            let Some(left) = h.left.take() else { return };
+            let gone = Arc::new(Over::default());
+            h.going = Some(gone.clone());
+            (left, gone)
+        };
+        log(format!("privacy screen off ({why})"));
+        drop(left);
+        gone.set();
     }
 
     /// Session `s` is over (once or more: the first time counts).
@@ -209,11 +324,20 @@ impl Server {
         }
     }
 
+    /// Moves the second screen to that side of the main display (from the host's UI).
+    pub fn move_second_screen(&self, side: Side) {
+        if let Some(s) = self.current() {
+            s.move_second_screen(side);
+        }
+    }
+
     /// Disconnects the current viewer (from the host's UI).
     pub fn disconnect(&self) {
         if let Some(s) = self.current() {
-            s.stop("disconnected on the host", BYE_CLOSED_ON_HOST);
+            s.end_second_screen();
+            s.stop("disconnected on the host", BYE_CLOSED_ON_HOST, false);
         }
+        self.put_back("disconnected on the host", None);
     }
 
     /// The session ended on the host for a reason the viewer should see (T_HOST_ERROR).
@@ -224,8 +348,20 @@ impl Server {
     }
 }
 
+/// See [`Server::tunnel`].
+pub struct Tunnel {
+    server: Arc<Server>,
+    local: SocketAddr,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.server.tunnels.lock().unwrap().remove(&self.local);
+    }
+}
+
 /// The discovery reply: version, TCP port, name, displays; then this computer's IPv4 addresses
-/// with their link kind (1 wired, 2 Wi-Fi), then the OS.
+/// with their link kind (1 wired, 2 Wi-Fi), the OS, its device id and what it can do (CAP_*).
 pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(256);
     w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&host.name());
@@ -235,7 +371,7 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
     for (ip, kind) in links {
         w.bytes(&ip.octets()).u8(kind);
     }
-    w.u8(host.os());
+    w.u8(host.os()).str8(uulan_core::device::id()).u32(host.caps());
     w.0
 }
 

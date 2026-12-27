@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Gdi::{
     SetStretchBltMode, SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_BOTTOM, DT_CENTER, DT_SINGLELINE,
     DT_VCENTER, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HMONITOR, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -425,8 +425,8 @@ impl Overlay {
             let has_picture = picture.is_some();
             PICTURE.with(|p| *p.borrow_mut() = picture);
             let mut wins = Vec::new();
-            if let Err(e) = cover(&mut wins) {
-                close(&mut wins);
+            let before = monitors();
+            if let Err(e) = cover(&mut wins, &before) {
                 PICTURE.with(|p| p.borrow_mut().take());
                 let _ = tx.send(Err(e));
                 return;
@@ -442,17 +442,16 @@ impl Overlay {
                 .inspect_err(|e| log(format!("privacy screen: no Ctrl+Alt+P here ({e})")))
                 .ok();
             let pointer = HiddenPointer::hide();
-            // Thread timer (not tied to wins[0]): survives rebuilds and retries if a display
-            // change left wins empty for a moment.
+            // Thread timer (not tied to wins[0]): survives rebuilds, and tries one that failed again.
             let timer = SetTimer(None, 0, 500, None);
+            let mut again = false;
             let _ = tx.send(Ok((GetCurrentThreadId(), has_picture)));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message == WM_TIMER && (msg.wParam.0 == timer || msg.wParam.0 == TIMER_TOPMOST) {
-                    if wins.is_empty() {
-                        if let Ok(()) = cover(&mut wins) {
-                            WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
-                        }
+                    if again && cover(&mut wins, &before).is_ok() {
+                        again = false;
+                        WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
                     } else {
                         raise(&wins);
                     }
@@ -476,9 +475,10 @@ impl Overlay {
                     // Coalesce bursts (each monitor's window gets WM_DISPLAYCHANGE).
                     let mut extra = MSG::default();
                     while PeekMessageW(&mut extra, None, WM_APP_REBUILD, WM_APP_REBUILD, PM_REMOVE).as_bool() {}
-                    close(&mut wins);
-                    if let Err(e) = cover(&mut wins) {
+                    again = false;
+                    if let Err(e) = cover(&mut wins, &before) {
                         log(format!("privacy screen: rebuild failed: {e:#}"));
+                        again = true;
                     }
                     WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
                     continue;
@@ -560,39 +560,83 @@ unsafe fn monitors() -> Vec<RECT> {
     out
 }
 
-unsafe fn cover(wins: &mut Vec<HWND>) -> Result<()> {
+/// Where windows go for the monitors there are `now`, and where they were `before`: with 熄屏 on those are
+/// off, and one that Windows turns on by itself is covered from its first picture. None for a place
+/// within another.
+fn places(now: &[RECT], before: &[RECT]) -> Vec<RECT> {
+    let within = |a: &RECT, b: &RECT| a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom;
+    let mut all: Vec<RECT> = Vec::new();
+    for r in now.iter().chain(before) {
+        if !all.iter().any(|a| within(r, a)) {
+            all.retain(|a| !within(a, r));
+            all.push(*r);
+        }
+    }
+    all
+}
+
+/// Windows over every monitor. Those of `wins` that are in their place stay (a new one costs up to
+/// half a second while Windows is busy with the monitors), the others go once the new ones are up.
+/// An error leaves them as they are.
+unsafe fn cover(wins: &mut Vec<HWND>, before: &[RECT]) -> Result<()> {
+    let now = monitors();
+    if now.is_empty() {
+        return Err(anyhow!("no monitors"));
+    }
+    let mut missing = places(&now, before);
+    let (stay, mut gone): (Vec<HWND>, Vec<HWND>) = wins.iter().partition(|&&h| {
+        let mut r = RECT::default();
+        let there = GetWindowRect(h, &mut r).is_ok() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
+        let place = missing.iter().position(|m| there && *m == r);
+        place.map(|i| missing.swap_remove(i)).is_some()
+    });
+    let mut new = Vec::new();
+    for r in &missing {
+        match put_up(r) {
+            Ok(h) => new.push(h),
+            Err(e) => {
+                close(&mut new);
+                return Err(e);
+            }
+        }
+    }
+    raise(&stay);
+    close(&mut gone);
+    *wins = stay;
+    wins.append(&mut new);
+    Ok(())
+}
+
+unsafe fn put_up(r: &RECT) -> Result<HWND> {
     if !register() {
         return Err(anyhow!("RegisterClassExW failed"));
     }
-    let hinst = GetModuleHandleW(None)?;
-    let rects = monitors();
-    if rects.is_empty() {
-        return Err(anyhow!("no monitors"));
+    let h = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+        CLASS,
+        w!("uulan"),
+        WS_POPUP,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        None,
+        None,
+        GetModuleHandleW(None)?,
+        None,
+    )?;
+    let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+    // Must succeed, or the viewer would see the black screen as well.
+    if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) {
+        let _ = DestroyWindow(h);
+        return Err(anyhow!("SetWindowDisplayAffinity: {e} (needs Windows 10 2004 or newer)"));
     }
-    for r in rects {
-        let h = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
-            CLASS,
-            w!("uulan"),
-            WS_POPUP,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            None,
-            None,
-            hinst,
-            None,
-        )?;
-        wins.push(h);
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
-        // Must succeed, or the viewer would see the black screen as well.
-        SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)
-            .map_err(|e| anyhow!("SetWindowDisplayAffinity: {e} (needs Windows 10 2004 or newer)"))?;
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-    Ok(())
+    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    // Until it is painted a layered window shows what is under it, and WM_PAINT comes last of all:
+    // while Windows was busy with the monitors the desktop was there to see for over a second.
+    let _ = UpdateWindow(h);
+    let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Ok(h)
 }
 
 unsafe fn close(wins: &mut Vec<HWND>) {
@@ -651,6 +695,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let _ = PostThreadMessageW(GetCurrentThreadId(), WM_APP_REBUILD, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
+        // It stays where it is, with the text at the new scale.
+        WM_DPICHANGED => {
+            let _ = InvalidateRect(hwnd, None, true);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -681,5 +730,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_monitors_that_are_off_stay_covered() {
+        let r = |left, top, w, h| RECT { left, top, right: left + w, bottom: top + h };
+        let (a, b) = (r(0, 0, 2560, 1440), r(2560, 0, 3840, 2160));
+        assert_eq!(places(&[a, b], &[a, b]), [a, b]);
+        // Only the virtual one is on.
+        assert_eq!(places(&[r(0, 0, 1920, 1080)], &[a, b]), [a, b]);
+        assert_eq!(places(&[r(0, 0, 3440, 1440)], &[a, b]), [r(0, 0, 3440, 1440), b]);
+        // Windows turned them on.
+        let v = r(6400, 0, 3440, 1440);
+        assert_eq!(places(&[a, b, v], &[a, b]), [a, b, v]);
     }
 }

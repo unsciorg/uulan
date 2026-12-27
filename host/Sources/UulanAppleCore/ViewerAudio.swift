@@ -2,8 +2,8 @@ import AVFoundation
 import Foundation
 
 /// Plays the host's sound (48 kHz s16 PCM). The jitter queue is the session's (Rust AudioQueue,
-/// shared with the Windows viewer): it waits for 30 ms after an underrun and drops back to 40 ms
-/// whenever more than 120 ms piles up; this only pulls from it on the render thread.
+/// shared by every viewer: how much it holds, lost packets, the clocks); this only pulls from it on
+/// the render thread.
 public final class AudioPlayer {
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?

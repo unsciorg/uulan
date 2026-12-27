@@ -36,7 +36,7 @@ targets:
         # Android): bump MARKETING_VERSION, commit, push the tag ios-v<version>
         # (.github/workflows/ios.yml checks that they match). tools/package-ios-ipa.sh sets the
         # build number to major * 10000 + minor * 100 + patch.
-        MARKETING_VERSION: "0.1.0"
+        MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.9"

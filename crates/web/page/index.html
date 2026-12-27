@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=overlays-content">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>uulan 网页控制</title>
+<link rel="icon" href="icon.png" type="image/png">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="app.webmanifest">
+<script src="theme.js"></script>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<div id="home">
+  <nav id="nav" aria-label="页面">
+    <div class="brand"><img src="icon.png" alt="" width="32" height="32"><span><strong>uulan</strong><small>网页控制</small></span></div>
+    <button data-page="devices" aria-current="page">设备</button>
+    <button data-page="settings" aria-current="false">设置</button>
+  </nav>
+  <main id="page-devices">
+    <header><div><h1>设备</h1><p id="via" class="dim">正在准备…</p></div><button id="rescan"><span>刷新</span></button></header>
+    <p id="trouble" class="trouble" role="alert" hidden></p>
+    <div id="devices"></div>
+    <section id="by-address">
+      <h3>按地址连接</h3>
+      <form id="manual">
+        <input id="address" placeholder="被控端地址，如 10.0.0.8" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" aria-label="被控端的地址">
+        <button class="main">连接</button>
+      </form>
+    </section>
+  </main>
+  <main id="page-settings" hidden>
+    <header><div><h1>设置</h1><p class="dim">保存在这个浏览器里</p></div></header>
+    <div id="settings"></div>
+  </main>
+</div>
+
+<div id="session" hidden>
+  <header id="bar">
+    <strong id="host"></strong>
+    <div id="tabs" role="tablist" aria-label="显示屏"></div>
+    <span id="status"></span>
+    <div id="tools" role="toolbar" aria-label="工具条"></div>
+  </header>
+  <div id="stage" tabindex="0" aria-label="对方的屏幕">
+    <canvas id="screen"></canvas>
+    <img id="pointer" alt="" hidden>
+  </div>
+  <div id="over" class="night">
+    <div id="stats" hidden></div>
+    <div id="mouse" hidden></div>
+    <button id="zoom" aria-label="完整显示" hidden></button>
+    <div id="transfers"></div>
+    <div id="veil" hidden></div>
+    <section id="panel" aria-label="操作" hidden></section>
+    <div id="rail" role="toolbar" aria-label="工具栏" hidden></div>
+    <button id="rail-tab" aria-label="展开工具栏" hidden></button>
+    <div id="dock" aria-label="键盘" hidden></div>
+    <button id="fab" title="控制中心" aria-label="控制中心" hidden></button>
+  </div>
+  <div id="curtain" class="night" hidden>
+    <div class="spin"></div><p id="curtain-text"></p><button id="curtain-stop">取消</button>
+  </div>
+  <textarea id="typing" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="输入文字" tabindex="-1"></textarea>
+</div>
+
+<div id="menus"></div>
+<div id="toasts" class="night" aria-live="polite"></div>
+<dialog id="password">
+  <form method="dialog">
+    <h2 id="password-title"></h2>
+    <p id="password-why" class="dim"></p>
+    <div class="field"><input id="password-text" type="password" placeholder="密码" enterkeyhint="go" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="密码"><button type="button" id="password-eye" aria-label="显示密码" aria-pressed="false"></button></div>
+    <label class="check"><input id="password-keep" type="checkbox">在这个浏览器里记住密码</label>
+    <div class="ends"><button value="no" type="button" id="password-no">取消</button><button value="yes" class="main">连接</button></div>
+  </form>
+</dialog>
+<dialog id="files">
+  <div class="files">
+    <header><button id="files-up" title="上一层" aria-label="上一层"></button><strong id="files-where"></strong><label class="check"><input id="files-hidden" type="checkbox">隐藏文件</label><button id="files-close" aria-label="关闭"></button></header>
+    <div id="files-list" tabindex="0"></div>
+    <footer><span id="files-picked" class="dim"></span><button id="files-get" class="main" disabled>下载到本机</button></footer>
+  </div>
+</dialog>
+<input id="pick-files" type="file" multiple hidden>
+<input id="pick-folder" type="file" webkitdirectory hidden>
+<input id="pick-picture" type="file" accept="image/*" hidden>
+</body>
+</html>

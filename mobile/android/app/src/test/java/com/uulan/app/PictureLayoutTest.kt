@@ -68,7 +68,7 @@ class PictureLayoutTest {
             pictureHeight = 1080
             coveredBottom = 900f
         }
-        layout.bringIntoSight(0.95f, 40f)
+        assertTrue(layout.bringIntoSight(0.5f, 0.95f, 40f))
         val shown = layout.shown()
         val cursorViewY = shown.top + 0.95f * shown.height
         assertTrue(cursorViewY <= 2000f - 900f)
@@ -105,5 +105,68 @@ class PictureLayoutTest {
         assertEquals(0f, shifted600.left, 0.5f)
         assertEquals(centered.width, shifted600.width, 0.5f)
         assertEquals(centered.height, shifted600.height, 0.5f)
+    }
+
+    private fun phone(width: Int, height: Int) = PictureLayout().apply {
+        viewWidth = width
+        viewHeight = height
+        pictureWidth = 1920
+        pictureHeight = 1080
+    }
+
+    @Test
+    fun uprightPhoneCanBeFilled() {
+        val layout = phone(1080, 2400)
+        // 1080 wide is 607.5 high: 3.95x fills it, less than the usual 4x.
+        assertEquals(3.95f, layout.fillZoom(), 0.01f)
+        assertEquals(4f, layout.maxZoom(), 0.001f)
+        layout.zoomAt(layout.fillZoom(), 0.5f, 0.5f)
+        assertEquals(2400f, layout.shown().height, 1f)
+        // An ultra-wide screen takes more than 4x.
+        layout.takePicture(3440, 1440)
+        assertEquals(5.31f, layout.maxZoom(), 0.01f)
+    }
+
+    @Test
+    fun turningThePhoneKeepsSizeAndPlace() {
+        val layout = phone(1080, 2400)
+        // (At 3x the picture is not yet as high as the phone: in the middle that way.)
+        layout.zoomAt(3f, 0.6f, 0.5f)
+        val before = layout.shown().width
+        layout.resize(2400, 1080)
+        assertEquals(before, layout.shown().width, 1f)
+        val (cx, cy) = layout.centre()
+        assertEquals(0.6f, cx, 0.02f)
+        assertEquals(0.5f, cy, 0.02f)
+
+        // The whole picture stays the whole picture.
+        val whole = phone(1080, 2400)
+        whole.resize(2400, 1080)
+        assertEquals(1f, whole.zoom, 0.001f)
+    }
+
+    @Test
+    fun sharperStreamKeepsTheZoomAndAnotherDisplayDoesNot() {
+        val layout = phone(1080, 2400)
+        layout.zoomAt(2f, 0.7f, 0.5f)
+        val before = layout.shown()
+        layout.takePicture(3840, 2160)
+        assertEquals(before.left, layout.shown().left, 1f)
+        assertEquals(2f, layout.zoom, 0.001f)
+        layout.takePicture(1080, 1920)
+        assertEquals(1f, layout.zoom, 0.001f)
+    }
+
+    @Test
+    fun pictureFollowsThePointerOnlyWhenItMust() {
+        val layout = phone(1920, 1080)
+        layout.zoomAt(2f, 0.5f, 0.5f)
+        assertFalse(layout.bringIntoSight(0.5f, 0.5f, 100f))
+        assertTrue(layout.bringIntoSight(0.8f, 0.5f, 100f))
+        val s = layout.shown()
+        assertEquals(1820f, s.left + 0.8f * s.width, 1f)
+        // Not past the picture's edge.
+        layout.bringIntoSight(1f, 0.5f, 100f)
+        assertEquals(1920f, layout.shown().let { it.left + it.width }, 1f)
     }
 }

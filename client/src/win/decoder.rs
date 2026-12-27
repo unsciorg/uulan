@@ -126,6 +126,12 @@ impl Decoder {
         Self::open(device, hevc, width, height, fps, Backend::Auto)
     }
 
+    /// The decoder that gives each access unit's picture at once, in order: the built-in one for
+    /// HEVC (Media Foundation's may hold pictures back). Media Foundation's does for H.264.
+    pub fn prompt(device: &ID3D11Device, hevc: bool, width: u32, height: u32, fps: u32) -> Result<Self> {
+        Self::open(device, hevc, width, height, fps, if hevc { Backend::D3d11va } else { Backend::Mf })
+    }
+
     pub fn open(device: &ID3D11Device, hevc: bool, width: u32, height: u32, fps: u32, backend: Backend) -> Result<Self> {
         let va = |device: &ID3D11Device| -> Result<Self> {
             let d = VaDecoder::new(device, width, height)?;
@@ -202,6 +208,15 @@ impl Decoder {
             }
         };
         r
+    }
+
+    /// The picture of this very access unit (a [`Self::prompt`] decoder's), or an error.
+    pub fn picture(&mut self, data: &[u8], frame_id: u32) -> Result<Decoded> {
+        let d = self.decode(data, frame_id)?.context("no picture came out of the decoder")?;
+        if d.sample_time != Some(frame_id as i64 * 10_000) {
+            bail!("the decoder gave an earlier picture");
+        }
+        Ok(d)
     }
 
     /// Discards everything queued inside the decoder (after loss, before a keyframe).

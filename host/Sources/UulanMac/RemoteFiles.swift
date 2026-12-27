@@ -23,7 +23,7 @@ final class RemoteFilesTable: NSTableView {
     }
 }
 
-/// 文件 › 从对方下载…: the host's files in a sheet on the viewer window. Folders open with a double
+/// 工具 › 从对方下载…: the host's files in a sheet on the viewer window. Folders open with a double
 /// click; what is picked goes to this Mac's Downloads over the file connection (Rust: FILE_DIR /
 /// FILE_FETCH), and shows in the transfer bar like any other batch.
 final class RemoteFilesSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {

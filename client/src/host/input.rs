@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use windows::Win32::Foundation::RECT;
+use uulan_core::proto::ScrollKind;
+use uulan_host_core::wheel::{Notches, NOTCH};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -14,6 +16,7 @@ pub struct Injector {
     rect: Mutex<RECT>,
     state: Mutex<State>,
     blocked: Mutex<Blocked>,
+    wheel: Mutex<Wheel>,
     /// Tells the viewer Windows drops its input to this exe (Some) or lets it through again (None).
     on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>,
 }
@@ -28,6 +31,28 @@ struct Blocked {
     app: String,
     told_us: u64,
 }
+
+/// Trackpad scrolling over a game (Injector::scroll).
+#[derive(Default)]
+struct Wheel {
+    notches: Notches,
+    /// The window last scrolled, whether it is a game's, and when that was looked up (net::now_us).
+    window: isize,
+    game: bool,
+    checked_us: u64,
+}
+
+/// The window classes of game engines. Not SDL's (SDL_app): it adds the steps up itself, and
+/// Steam's own window, a browser, has it too.
+const GAME_CLASSES: [&str; 7] = [
+    "Engine", // Godot
+    "LWJGL",  // libGDX and other Java games
+    "GLFW30",
+    "UnityWndClass",
+    "UnrealWindow",
+    "YYGameMakerYY",
+    "Valve001",
+];
 
 /// How often the viewer is reminded while it keeps sending input that Windows drops.
 const BLOCKED_REMIND_US: u64 = 15_000_000;
@@ -102,25 +127,57 @@ fn token_elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
 }
 
 fn process_name(pid: u32) -> String {
+    let Some(path) = process_path(pid) else {
+        return format!("pid {pid}");
+    };
+    path.rsplit('\\').next().unwrap_or(&path).to_string()
+}
+
+fn process_path(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return format!("pid {pid}");
-        };
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
-        if !ok {
-            return format!("pid {pid}");
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit('\\').next().unwrap_or(&path).to_string()
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// The window a wheel message goes to: the one under the pointer.
+fn window_under_pointer() -> HWND {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_err() {
+            return HWND::default();
+        }
+        GetAncestor(WindowFromPoint(p), GA_ROOT)
+    }
+}
+
+fn is_game(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    let mut class = [0u16; 64];
+    let mut pid = 0u32;
+    let n = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetClassNameW(hwnd, &mut class)
+    };
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    looks_like_a_game(&class, || process_path(pid))
+}
+
+/// By the engine's window class, or an exe out of a Steam library.
+fn looks_like_a_game(class: &str, exe: impl FnOnce() -> Option<String>) -> bool {
+    GAME_CLASSES.contains(&class)
+        || exe().is_some_and(|p| p.to_ascii_lowercase().contains("\\steamapps\\common\\"))
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -139,6 +196,7 @@ impl Injector {
             rect: Mutex::new(rect),
             state: Mutex::new(State { pos, ..Default::default() }),
             blocked: Mutex::new(Blocked::default()),
+            wheel: Mutex::new(Wheel::default()),
             on_blocked,
         }
     }
@@ -263,7 +321,36 @@ impl Injector {
     }
 
     /// 1/120 notch units; dy > 0 = up (same sign as WHEEL_DELTA), dx > 0 = right.
-    pub fn scroll(&self, dx: i16, dy: i16) {
+    ///
+    /// Browsers and most programs go as far as the small steps of a trackpad add up to. Games
+    /// mostly count the messages: each step, and each one the trackpad coasts on with, would be a
+    /// whole notch. They get notches, as from a wheel, and nothing once the fingers are off.
+    pub fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind) {
+        if kind.precise() {
+            let mut w = self.wheel.lock().unwrap();
+            let now = crate::net::now_us();
+            super::desktop::follow_every(std::time::Duration::from_millis(500));
+            let hwnd = window_under_pointer();
+            if w.window != hwnd.0 as isize || now.saturating_sub(w.checked_us) > 1_000_000 {
+                w.window = hwnd.0 as isize;
+                w.checked_us = now;
+                w.game = is_game(hwnd);
+            }
+            if w.game {
+                if kind == ScrollKind::Coasting {
+                    return;
+                }
+                let (nx, ny) = w.notches.add(dx, dy, now);
+                drop(w);
+                // One message each, for those that count them.
+                let notch = |n: i32, flags| (0..n.abs()).map(move |_| mouse(0, 0, n.signum() * NOTCH, flags));
+                let v: Vec<INPUT> = notch(ny, MOUSEEVENTF_WHEEL).chain(notch(nx, MOUSEEVENTF_HWHEEL)).collect();
+                if !v.is_empty() {
+                    self.send(&v);
+                }
+                return;
+            }
+        }
         let mut v = Vec::with_capacity(2);
         if dy != 0 {
             v.push(mouse(0, 0, dy as i32, MOUSEEVENTF_WHEEL));
@@ -356,5 +443,23 @@ impl Injector {
         if !v.is_empty() {
             self.send(&v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_a_game;
+
+    #[test]
+    fn games_are_told_from_other_programs() {
+        let game = |class: &str, exe: &str| looks_like_a_game(class, || Some(exe.to_string()));
+        // Godot, wherever it is installed; any engine, out of a Steam library.
+        assert!(game("Engine", r"D:\Games\SlayTheSpire2.exe"));
+        assert!(game("Frostbite", r"C:\Program Files (x86)\Steam\SteamApps\common\Some Game\game.exe"));
+        assert!(!game("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(!game("CabinetWClass", r"C:\Windows\explorer.exe"));
+        // Steam itself is a browser.
+        assert!(!game("SDL_app", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe"));
+        assert!(!looks_like_a_game("", || None));
     }
 }

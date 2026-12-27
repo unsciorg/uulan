@@ -240,6 +240,7 @@ mod tests {
                 settings: req.settings,
                 display_id: 0,
                 host_name: None,
+                host_id: None,
                 displays: Vec::new(),
                 host_os: None,
                 error: None,

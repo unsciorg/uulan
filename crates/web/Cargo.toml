@@ -1,0 +1,26 @@
+[package]
+name = "uulan-web"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jizizr/uulan"
+publish = false
+description = "The web viewer's gateway in the host: serves the page and carries its session (WebTransport, else WebSocket)"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+serde_json = "1"
+socket2 = "0.5"
+time = "0.3"
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+uulan-core = { path = "../core" }
+uulan-host-core = { path = "../host-core" }
+wtransport = { version = "0.7.2", default-features = false, features = ["quinn", "ring"] }
+
+[build-dependencies]
+flate2 = "1"

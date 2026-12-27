@@ -31,6 +31,7 @@ import com.uulan.app.model.CodecPref
 import com.uulan.app.model.FPS_CHOICES
 import com.uulan.app.model.Quality
 import com.uulan.app.model.Resolution
+import com.uulan.app.model.ToolbarHiding
 import com.uulan.app.model.TouchMode
 import com.uulan.app.model.VideoTransport
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -86,15 +87,6 @@ fun SettingsTab(
                 SmallTitle(text = "画质与编码")
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
-                        title = "默认分辨率",
-                        summary = "按被控端屏幕比例适配，不放大",
-                        items = Resolution.entries.map { it.label },
-                        selectedIndex = Resolution.entries.indexOf(settings.resolution).coerceAtLeast(0),
-                        onSelectedIndexChange = { idx ->
-                            engine.updateSettings { it.copy(resolution = Resolution.entries[idx]) }
-                        },
-                    )
-                    WindowDropdownPreference(
                         title = "目标帧率",
                         items = FPS_CHOICES.map { "$it fps" },
                         selectedIndex = FPS_CHOICES.indexOf(settings.fps).coerceAtLeast(0),
@@ -104,6 +96,7 @@ fun SettingsTab(
                     )
                     WindowDropdownPreference(
                         title = "画质档位",
+                        summary = "只影响压缩程度（码率），不改变画面大小",
                         items = Quality.entries.map { it.label },
                         selectedIndex = Quality.entries.indexOf(settings.quality).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -154,7 +147,7 @@ fun SettingsTab(
                     WindowDropdownPreference(
                         title = "视频编码",
                         summary = if (hevcAvailable) {
-                            "自动模式下 4K 或 4:4:4 优先选择 HEVC"
+                            "自动模式优先用 HEVC，对方显卡编 HEVC 更慢时用 H.264"
                         } else {
                             "当前设备不支持 HEVC 硬件解码，已限制使用 H.264"
                         },
@@ -190,6 +183,15 @@ fun SettingsTab(
                             if (allow444) {
                                 engine.updateSettings { it.copy(chroma444 = on) }
                             }
+                        },
+                    )
+                    WindowDropdownPreference(
+                        title = "传输分辨率上限",
+                        summary = "默认按手机屏幕的大小传，放大时自动更清楚。对方显卡编码太慢、帧率上不去时可以限制",
+                        items = Resolution.entries.map { it.label },
+                        selectedIndex = Resolution.entries.indexOf(settings.maxResolution).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            engine.updateSettings { it.copy(maxResolution = Resolution.entries[idx]) }
                         },
                     )
                 }
@@ -244,7 +246,7 @@ fun SettingsTab(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     WindowDropdownPreference(
                         title = "默认操控模式",
-                        summary = "触控板模式单指移动光标，直触模式点击即操作",
+                        summary = mobile.touchMode.note,
                         items = TouchMode.entries.map { it.label },
                         selectedIndex = TouchMode.entries.indexOf(mobile.touchMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -261,7 +263,7 @@ fun SettingsTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "光标移动灵敏度",
+                                text = "指针速度",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = MiuixTheme.colorScheme.onSurface,
@@ -274,14 +276,31 @@ fun SettingsTab(
                         }
                         Spacer(Modifier.height(8.dp))
                         Slider(
-                            value = ((mobile.sensitivity - 0.25f) / 2.75f).coerceIn(0f, 1f),
+                            value = ((mobile.sensitivity - 0.25f) / 2.25f).coerceIn(0f, 1f),
                             onValueChange = { frac ->
-                                val sens = (0.25f + frac * 2.75f).coerceIn(0.25f, 3.0f)
+                                val sens = (0.25f + frac * 2.25f).coerceIn(0.25f, 2.5f)
                                 val snapped = (sens * 20f).roundToInt() / 20f
                                 engine.updateMobilePrefs { it.copy(sensitivity = snapped) }
                             },
                         )
                     }
+                    SwitchPreference(
+                        title = "显示鼠标按键",
+                        summary = "鼠标指针模式下，在画面上显示左键、右键、中键和滚轮",
+                        checked = mobile.showMouseButtons,
+                        onCheckedChange = { on ->
+                            engine.updateMobilePrefs { it.copy(showMouseButtons = on) }
+                        },
+                    )
+                    WindowDropdownPreference(
+                        title = "自动隐藏工具栏",
+                        summary = "收起后屏幕边上留一个小标签，点它就回来",
+                        items = ToolbarHiding.entries.map { it.label },
+                        selectedIndex = ToolbarHiding.entries.indexOf(mobile.toolbarHiding).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            engine.updateMobilePrefs { it.copy(toolbarHiding = ToolbarHiding.entries[idx]) }
+                        },
+                    )
                     SwitchPreference(
                         title = "自然滚轮方向",
                         summary = "双指滑动方向与手机列表滚动方向一致",

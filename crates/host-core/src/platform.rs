@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uulan_core::files::{Browse, FileLink};
-use uulan_core::proto::DisplayInfo;
+use uulan_core::net::ScreenDevice;
+use uulan_core::proto::{DisplayInfo, ScrollKind};
+use uulan_core::second_screen::Desk;
 
+pub use crate::screens::{Place, Seen};
 pub use crate::session::{FrameOut, SessionLink};
 
 /// What the viewer asked for, as far as choosing and preparing a display goes.
@@ -24,6 +27,9 @@ pub struct DisplayRequest {
     pub fps: u32,
     /// The viewer's screen: pixels and scale in percent (a virtual display is made that size).
     pub screen: Option<(u16, u16, u16)>,
+    /// 副屏: a virtual display for this device, `screen` big, beside the ones there are, whether or
+    /// not this computer has its own; refused where none can be made.
+    pub second_screen: Option<ScreenDevice>,
 }
 
 /// A session the host can't start: the HelloAck status and why, for the viewer.
@@ -77,8 +83,10 @@ pub trait Host: Send + Sync + 'static {
         None
     }
     /// Prepares displays for a viewer (wakes monitors, makes a virtual one if there is none) and
-    /// picks one. `link` reaches the viewer for the whole session.
-    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal>;
+    /// picks one. `link` reaches the viewer for the whole session. The session before is over.
+    /// `kept`: what `Privacy::keep` left of it, for this one to go on with as it is (`Privacy::on`);
+    /// what of it is no use any more is put back here.
+    fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>, kept: Option<Kept>) -> Result<Box<dyn HostSession>, Refusal>;
     /// The viewer's words for an error (`when`: e.g. "开始推流时").
     fn explain(&self, e: &anyhow::Error, when: &str) -> String {
         match e.downcast_ref::<ForViewer>().or_else(|| e.chain().find_map(|c| c.downcast_ref::<ForViewer>())) {
@@ -93,10 +101,17 @@ pub trait HostSession: Send + Sync {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// The display streamed: id and name.
     fn display(&self) -> (u32, String);
-    /// A new viewer wants `req`, and this session must end before displays are set up for it
-    /// (its screens are dark, or it holds a virtual display of another size).
-    fn blocks_display_setup(&self, _req: &DisplayRequest) -> bool {
-        false
+    /// Which displays are there and which one the picture comes from: asked about once a second, so
+    /// it must be cheap. None: this platform doesn't follow them, or it is a second screen's session,
+    /// whose picture stays on the display made for it.
+    fn look(&self) -> Option<Seen> {
+        None
+    }
+    /// Moves the picture (`SessionLink::video_switched`) and the input there, and returns once the
+    /// stream shows it. `Virtual`: makes one first; the others let it go again. Never called while
+    /// the privacy screen has moved the picture, nor at the same time as any of `Privacy`.
+    fn go_to(&self, _to: Place) -> anyhow::Result<()> {
+        anyhow::bail!("this host stays on one display")
     }
     /// Opens capture + encode. Frames go to `out`.
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> anyhow::Result<Arc<dyn Video>>;
@@ -115,6 +130,17 @@ pub trait HostSession: Send + Sync {
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
         None
     }
+    /// A second screen's session: where the displays are now, in desktop coordinates. None: its
+    /// display is the only one.
+    fn desk(&self) -> Option<Desk> {
+        None
+    }
+    /// Moves the second screen's top left corner there; input and pointer follow. Back once it is.
+    fn place(&self, _at: (i32, i32)) -> anyhow::Result<()> {
+        anyhow::bail!("this platform can't move displays")
+    }
+    /// Before `stop`, when no reconnect is to be expected: the virtual display goes right away.
+    fn leave(&self) {}
     /// What is copied here, for T_FILE_PULL.
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
         Err("这台电脑不支持取回复制的文件".into())
@@ -124,19 +150,29 @@ pub trait HostSession: Send + Sync {
     fn may_wait_here(&self) -> bool {
         true
     }
-    /// The session is over: let go of displays, virtual displays, keep-awake.
+    /// The session is over: let go of displays, virtual displays, keep-awake (not of what
+    /// `Privacy::keep` gave away).
     fn stop(&self);
 }
+
+/// The privacy screen between two sessions of a viewer that connects again: the cover up, the
+/// displays dark, as they are. Dropping it (on any thread) puts everything back.
+pub type Kept = Box<dyn Any + Send>;
 
 /// How to open the video pipeline.
 pub struct VideoSpec {
     pub req: (u32, u32),
-    /// HEVC region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`; 0: plain video). A
+    /// Region updates granted (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`; 0: plain video). A
     /// platform that sends them sets `VideoInfo::regions` and sends with `FrameOut::send_region`.
     pub regions: u32,
     /// The viewer's window: start at its size.
     pub viewport: Option<(u32, u32)>,
     pub hevc: bool,
+    /// With `hevc`: the viewer takes H.264 as well; a platform whose encoder is slower with HEVC
+    /// uses that.
+    pub hevc_optional: bool,
+    /// With `hevc` and `regions`: a platform that has no region updates of that sends H.264 ones.
+    pub h264_regions: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     /// The viewer gets audio: a platform that captures it with the video starts it here
@@ -146,6 +182,9 @@ pub struct VideoSpec {
     /// picks `base` with `stream::base_size` (it knows whether its encoder runs on the CPU) and
     /// the stream size with `stream::window_size`, then asks here.
     pub rates: Box<dyn Fn((u32, u32), (u32, u32)) -> (u32, u32) + Send + Sync>,
+    /// Whether the viewer is dragging or scrolling (the session's input goes through it), for
+    /// region updates' refinement.
+    pub motion: Arc<crate::regions::pace::Motion>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -158,7 +197,7 @@ pub struct VideoInfo {
     pub size: (u32, u32),
     pub hevc: bool,
     pub chroma_444: bool,
-    /// Sending HEVC region updates.
+    /// Sending region updates.
     pub regions: bool,
     /// For the log: encoder and GPU.
     pub encoder: String,
@@ -176,8 +215,11 @@ pub struct VideoStats {
     pub superseded: u32,
     pub dropped: u32,
     pub keyframes: u32,
-    /// Times the screen changed, where the platform can tell (Windows): with `captured` it tells
-    /// a still screen from a pipeline that can't keep up.
+    /// Whole pictures among `encoded`, where region updates can take their place (None: they
+    /// can't, every picture is a whole one).
+    pub whole: Option<u32>,
+    /// Times the screen changed, where the platform can tell (Windows; a Mac capturing with
+    /// CGDisplayStream): with `captured` it tells a still screen from a pipeline that can't keep up.
     pub desktop: Option<u32>,
     /// Waiting for the encoder.
     pub enc_queue: StageSummary,
@@ -203,7 +245,8 @@ pub trait Input: Send + Sync {
     fn key(&self, scancode: u16, down: bool, repeat: bool);
     /// `at_current`: press where the pointer is (x, y ignored).
     fn button(&self, button: u8, down: bool, x: u16, y: u16, at_current: bool);
-    fn scroll(&self, dx: i16, dy: i16);
+    /// 1/120 notch units.
+    fn scroll(&self, dx: i16, dy: i16, kind: ScrollKind);
     /// Stream pixels.
     fn mouse_move(&self, x: u16, y: u16);
     fn mouse_rel(&self, dx: i16, dy: i16);
@@ -213,7 +256,7 @@ pub trait Input: Send + Sync {
 }
 
 pub trait Cursor: Send {
-    /// Stream pixels per display pixel: how big the pointer is drawn.
+    /// The pointer's pixels per display pixel: how big it is drawn.
     fn set_scale(&self, scale: f32);
     fn stop(&self);
 }
@@ -258,11 +301,32 @@ pub trait Privacy: Send {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String>;
     fn uncover(&mut self);
     fn set_image(&mut self, image: Option<Vec<u8>>);
-    /// Displays dark. `screen`: the viewer's screen, for a virtual display that size (超级屏);
-    /// the platform moves the stream to it (`SessionLink::video_switched`).
+    /// 熄屏 itself gathers the windows on a virtual display the size of the viewer's screen
+    /// (Windows), so 超级屏 of that size is the same: `displays_off(None)`.
+    fn dark_gathers_windows(&self) -> bool {
+        false
+    }
+    /// Displays dark. `screen`: 超级屏, the windows on a virtual display that size (OWN_SCREEN: the
+    /// viewer's); the platform moves the stream to it (`SessionLink::video_switched`). Also while they
+    /// are off, for another `screen`: they don't come on in between. (If that fails, `displays_on`
+    /// follows.)
     fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
+    /// Looked at about once a second while they are off: one that came on by itself goes off again.
+    /// An error: they can't stay off (the virtual display is gone), and come back on.
+    fn keep_off(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Displays back (and the stream on the display it started on).
     fn displays_on(&mut self);
+    /// The session ends, but its viewer is coming back: gives away what is on for `Host::open` to
+    /// take over. None: it can't stay (then `displays_on` and `uncover` follow).
+    fn keep(&mut self) -> Option<Kept> {
+        None
+    }
+    /// What this session took over (`Host::open`): whether the cover is up, and the displays dark.
+    fn on(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
 /// Files and folders on the host, for the file connection.

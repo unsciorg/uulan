@@ -7,10 +7,14 @@ struct SessionView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            RemoteDisplayRepresentable(viewModel: viewModel)
-                .ignoresSafeArea()
+            if viewModel.secondScreen != nil {
+                SecondScreenView(viewModel: viewModel)
+            } else {
+                RemoteDisplayRepresentable(viewModel: viewModel)
+                    .ignoresSafeArea()
 
-            SessionControlsOverlay(viewModel: viewModel)
+                SessionControlsOverlay(viewModel: viewModel)
+            }
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)

@@ -31,3 +31,43 @@ e51fdf6 fix(desktop): 被控 Mac 的画面缩小后，控制端的鼠标指针�
 ede3425 feat(windows): Windows 控制端可选「HEVC 局部更新」，被控端只发变化的区域，4K 高帧率更流畅（@EdwinHu-OvO，#22）
 752e984 feat(mac): Mac 被控端支持 HEVC 局部更新，只编码变化的区域，M4 上 4K 可达 110 帧以上（@EdwinHu-OvO，#22）
 f7b592d perf(desktop): 局部更新认得出重复文字的移动，代码、表格、网页滚动不再整片重发
+d2675f6 fix: 开着 Tailscale 等 VPN 时，也能找到局域网里的电脑（@loosheng，#21）
+c6e5615 chore(release): PR #21 的整理提交
+e68c092 perf: HEVC 局部更新改成异步编码：编码一张图时就开始比较下一帧，同一帧的变化可以分成两张图集同时编码，4K 拖动和滚动接近 140 帧（@EdwinHu-OvO，#26）
+46fc6b4 perf(mac): HEVC 局部更新按编码器实测的处理速度安排下一帧，编码器不排队也不空等（@EdwinHu-OvO，#26）
+00994a7 fix: 画面只是偶尔变化时，被控端不再误把帧率降下来，降了之后断断续续地操作也能恢复（@EdwinHu-OvO，#26）
+41d83b8 fix(windows): 较老的 Intel 核显（UHD 630 等）在控制端选了 HEVC 时照样用 HEVC 编码（@EdwinHu-OvO，#26）
+c465caf perf(windows): Intel 核显用 Quick Sync 编码时少一次显存复制（@EdwinHu-OvO，#26）
+f5c61f9 chore(release): PR #26，记在 e68c092 那条里
+3578614 chore(release): PR #26，记在 e68c092 那条里
+bf3108a chore(release): PR #26，记在 e68c092 那条里
+6a8dbb8 chore(release): PR #26，记在 e68c092 那条里
+b29455d chore(release): PR #26，记在 e68c092 那条里
+1c49f14 chore(release): PR #26，记在 e68c092 那条里
+f614075 chore(release): PR #26，记在 e68c092 那条里
+381b646 chore(release): PR #26，记在 e68c092 那条里
+982b43a chore(release): PR #26，记在 46fc6b4 那条里
+88eec53 chore(release): PR #26，记在 e68c092 那条里
+61eea85 chore(release): PR #26，记在 e68c092 那条里
+3cd46d9 chore(release): PR #26，记在 c465caf 那条里
+35147a8 chore(release): PR #26 的整理提交
+b16551c chore(release): PR #26 的整理提交
+1a50e4b chore(release): PR #26 的整理提交
+921ccc4 chore(release): PR #26 的整理提交
+3586f09 chore(release): PR #26 的整理提交
+85affaf chore(release): PR #26 的整理提交
+30e0094 chore(release): PR #26 的整理提交
+d573a11 chore(release): 换成 5c8a9d1 的改法（PR #26）
+e173930 chore(release): 换成 a199599 的改法（PR #26）
+f280585 chore(release): 换成 a199599 的改法（PR #26）
+83708ae chore(release): PR #26 的整理提交
+07fbb0b chore(release): PR #26 的整理提交
+7155860 chore(release): PR #26 的整理提交
+84499c7 chore(release): PR #26 的整理提交
+917c22c chore(release): 换成 a199599 的改法（PR #26）
+df8a9a8 chore(release): PR #26 的整理提交
+e2628e8 chore(release): PR #26 的整理提交
+d146ed3 chore(release): PR #26 的整理提交
+70b7fe3 chore(release): PR #26 的整理提交
+a316b81 chore(release): PR #26 的整理提交
+ec63b7f perf(mac): HEVC 局部更新按实测码率在区域包和整幅画面之间切换，比整幅编码贵太多时就改用整幅

@@ -54,8 +54,9 @@ impl Do {
 
 /// How pictures are read: the `image` crate with the `pictures` feature, else bytes only.
 pub trait Pictures {
-    /// What a picture file looks like (`Look::new`).
-    fn look(&self, file: &[u8]) -> Option<Look>;
+    /// What a picture file looks like (`Look::new`): with its values as they are, and as sRGB when
+    /// it has a colour profile. Another program may have kept either.
+    fn looks(&self, file: &[u8]) -> Vec<Look>;
     /// A picture file as PNG.
     fn png(&self, file: &[u8]) -> Option<Vec<u8>>;
 }
@@ -64,8 +65,8 @@ pub trait Pictures {
 pub struct BytesOnly;
 
 impl Pictures for BytesOnly {
-    fn look(&self, _: &[u8]) -> Option<Look> {
-        None
+    fn looks(&self, _: &[u8]) -> Vec<Look> {
+        Vec::new()
     }
     fn png(&self, file: &[u8]) -> Option<Vec<u8>> {
         is_png(file).then(|| file.to_vec())
@@ -81,18 +82,28 @@ pub struct Decoder;
 
 #[cfg(feature = "pictures")]
 impl Pictures for Decoder {
-    fn look(&self, file: &[u8]) -> Option<Look> {
-        let img = image::load_from_memory(file).ok()?.to_rgba8();
-        Look::new(img.width(), img.height(), img.as_raw())
+    fn looks(&self, file: &[u8]) -> Vec<Look> {
+        let plain = image::load_from_memory(file).ok().map(|i| i.into_rgba8());
+        let plain = plain.and_then(|i| Look::new(i.width(), i.height(), i.as_raw()));
+        let srgb = crate::srgb::pixels(file).and_then(|p| Look::new(p.w, p.h, &p.rgba));
+        plain.into_iter().chain(srgb).collect()
     }
     fn png(&self, file: &[u8]) -> Option<Vec<u8>> {
+        use image::{ImageDecoder, ImageEncoder};
         if is_png(file) {
             return Some(file.to_vec());
         }
-        let img = image::load_from_memory(file).ok()?;
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-        Some(out.into_inner())
+        let mut dec = image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().ok()?.into_decoder().ok()?;
+        // What its colours mean goes along (a CMYK picture is RGB by now).
+        let profile = dec.icc_profile().ok().flatten().filter(|p| p.get(16..20) != Some(b"CMYK"));
+        let img = image::DynamicImage::from_decoder(dec).ok()?;
+        let mut out = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+        if let Some(p) = profile {
+            enc.set_icc_profile(p).ok()?;
+        }
+        img.write_with_encoder(enc).ok()?;
+        Some(out)
     }
 }
 
@@ -185,7 +196,7 @@ impl ClipWatch {
         let small = std::fs::metadata(p).is_ok_and(|m| m.len() > 0 && m.len() <= MAX_CLIP_IMAGE);
         let file = small.then(|| std::fs::read(p).ok()).flatten()?;
         let pics = &self.pictures;
-        match self.last.seen(&file, |b| pics.look(b)) {
+        match self.last.seen(&file, |b| pics.looks(b)) {
             Seen::Again(Some(png)) => Some(Do::PutBack(png)),
             Seen::Again(None) => Some(Do::Nothing),
             Seen::New if self.files => {
@@ -285,7 +296,7 @@ mod tests {
         };
         let (png, bmp) = (enc(image::ImageFormat::Png), enc(image::ImageFormat::Bmp));
         let d = Decoder;
-        assert!(d.look(&png).unwrap().same(&d.look(&bmp).unwrap()));
+        assert!(d.looks(&png)[0].same(&d.looks(&bmp)[0]));
         assert!(is_png(&d.png(&bmp).unwrap()));
     }
 }

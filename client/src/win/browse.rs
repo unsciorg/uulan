@@ -1,4 +1,4 @@
-//! 文件 › 从对方下载… (Windows viewer): a window over the session that browses the host's files
+//! 工具 › 从对方下载… (Windows viewer): a window over the session that browses the host's files
 //! (`FileLink::list_dir`) and has what is picked sent here, into Downloads (`FileLink::download`).
 //! Owned by the session window and run by its thread (keys typed in it stay here: the keyboard
 //! hook only forwards while the session window is in front); listings come from a worker thread.

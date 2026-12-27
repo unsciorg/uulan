@@ -14,33 +14,40 @@ mod displays;
 mod encoder;
 mod hdr;
 mod input;
+mod mouse;
 pub(crate) use input::self_elevated;
 mod nvenc;
+mod places;
 mod platform;
 mod qsv;
 mod qsv_sys;
 mod power;
 pub(crate) mod privacy;
 mod reason;
+pub(crate) mod second_screen;
 pub mod service;
 pub mod vdisplay;
+mod worker;
 
 use crate::proto::*;
 use anyhow::Result;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use uulan_core::second_screen::{Peer, Side};
 
 pub struct HostOptions {
     pub port: u16,
     pub password: String,
     pub max_fps: u32,
     pub max_kbps: u32,
+    /// `run`: with the web viewer's page.
+    pub web: bool,
 }
 
 impl Default for HostOptions {
     fn default() -> Self {
-        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000 }
+        HostOptions { port: DEFAULT_PORT, password: String::new(), max_fps: 240, max_kbps: 400_000, web: false }
     }
 }
 
@@ -92,11 +99,12 @@ fn open_log_named(name: &str) {
 /// The host: the shared engine (crates/host-core) on this PC's adapters (platform.rs).
 pub struct Server {
     core: Arc<uulan_host_core::Server>,
+    web: uulan_web::Switch,
 }
 
-/// The current session in a line for the UI: "{ip} · {w}×{h} · {display}".
-fn status_text(s: &uulan_host_core::Status) -> String {
-    format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display)
+/// The current session for the UI: "{ip} · {w}×{h} · {display}".
+fn peer(s: &uulan_host_core::Status) -> Peer {
+    Peer { text: format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display), second_screen: s.second_screen.clone() }
 }
 
 impl Server {
@@ -105,13 +113,27 @@ impl Server {
         self.core.set_password(pw);
     }
 
-    pub fn set_on_status(&self, f: Box<dyn Fn(Option<String>) + Send>) {
+    pub fn set_on_status(&self, f: Box<dyn Fn(Option<Peer>) + Send>) {
         let f = Mutex::new(f);
-        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(status_text)));
+        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(peer)));
     }
 
+    /// Moves the second screen there is now, if any.
+    pub fn move_second_screen(&self, side: Side) {
+        self.core.move_second_screen(side);
+    }
+
+    /// Off: the web viewer's page too (`set_web` again once it is on).
     pub fn set_enabled(&self, on: bool) {
+        if !on {
+            self.web.off();
+        }
         self.core.set_enabled(on);
+    }
+
+    /// The web viewer's page: its port. `dir`: where its certificate is kept.
+    pub fn set_web(&self, on: bool, dir: &std::path::Path) -> Result<Option<u16>> {
+        self.web.set(&self.core, on, dir)
     }
 
     /// Takes new connections or not (refused ones are told `why_off`); the current session, if
@@ -383,6 +405,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
+    crate::files::clean_clip_images();
     uulan_host_core::set_log(|line| log(line));
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let core = uulan_host_core::Server::start(
@@ -394,10 +417,11 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
             max_kbps: opts.max_kbps,
             // Every 500 ms interval and change, next to host.log (for tuning; 20 MiB × 3 at most).
             telemetry_log: std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("uulan").join("telemetry.jsonl")),
+            second_screens: second_screen::places_file(),
             ..Default::default()
         },
     )?;
-    let server = Arc::new(Server { core });
+    let server = Arc::new(Server { core, web: Default::default() });
     let ds = displays::all();
     log(format!(
         "displays: {}",
@@ -408,7 +432,12 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
 
 /// Command-line host: runs until the process is killed.
 pub fn run(opts: HostOptions) -> Result<()> {
-    let _server = start(opts)?;
+    let web = opts.web;
+    let server = start(opts)?;
+    let dir = crate::config::data_dir().unwrap_or_else(std::env::temp_dir);
+    if let Some(p) = server.set_web(web, &dir)? {
+        eprintln!("web viewer: https://<this computer's address>:{p}/");
+    }
     loop {
         std::thread::park();
     }
@@ -564,6 +593,11 @@ pub fn system_report() -> String {
         },
         if self_elevated() { "是" } else { "否" }
     );
+    s += &format!("虚拟显示器：{}\n", match vdisplay::status() {
+        vdisplay::Status::Ready => "驱动已装".to_string(),
+        vdisplay::Status::Borrowed => "借用别的程序装的".to_string(),
+        vdisplay::Status::Missing(why) => why,
+    });
     s += "\n显卡：\n";
     let mut any = false;
     unsafe {
@@ -608,6 +642,10 @@ pub fn system_report() -> String {
     }
     for d in all {
         s += &format!("  {} \"{}\" {}×{}{} 在 {}\n", d.id, d.name, d.width(), d.height(), if d.main { " 主屏" } else { "" }, d.adapter);
+    }
+    s += "\nWindows 认出的显示器：\n";
+    for d in displays::describe() {
+        s += &format!("  {d}\n");
     }
     s += "\n硬件视频编码器：\n";
     let encoders = encoder::describe();
