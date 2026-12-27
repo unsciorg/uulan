@@ -2,7 +2,7 @@
 //!
 //! Keeps high-bitrate video off UDP when cross-ISP UDP QoS throttles it, while audio, mouse
 //! movement, ping/pong and telemetry continue on UDP. Uses a bounded send buffer (1 MiB) and a
-//! drop-to-keyframe queue so a slow TCP link never accumulates multi-second latency.
+//! drop-to-keyframe queue so a slow TCP link cannot accumulate unbounded pending frames.
 
 use crate::log;
 use crate::stats::{StageSampler, StageSummary};
@@ -19,10 +19,13 @@ use uulan_core::proto::*;
 /// Bounded kernel send buffer: big enough for high-bitrate WAN BDP (100 Mbps @ 50 ms = 625 KiB),
 /// small enough to avoid multi-second kernel bufferbloat.
 const TCP_VIDEO_SNDBUF: usize = 1 << 20;
-/// Drop stale queued frames once this many frames wait behind an in-flight write.
+/// Hard limits on pending frames, excluding the single write already in progress.
 const MAX_QUEUED_FRAMES: usize = 3;
-/// Or once the oldest queued frame has waited this long without going out.
+const MAX_QUEUED_BYTES: usize = MAX_VIDEO_FRAME;
+/// Drop queued frames that have waited this long without going out.
 const MAX_QUEUE_AGE_US: u64 = 100_000;
+/// Retry when the session's keyframe throttle suppressed a recovery request.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(400);
 
 struct VideoJob {
     data: Vec<u8>,
@@ -32,10 +35,57 @@ struct VideoJob {
     frame_id: u32,
 }
 
-#[derive(Default)]
 struct Queue {
     frames: VecDeque<VideoJob>,
+    waiting_key: bool,
+    request_key: bool,
     closed: bool,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self { frames: VecDeque::new(), waiting_key: true, request_key: false, closed: false }
+    }
+}
+
+impl Queue {
+    fn stale(&self, now: u64) -> bool {
+        self.frames.front().is_some_and(|f| now.saturating_sub(f.enqueued_us) >= MAX_QUEUE_AGE_US)
+    }
+
+    fn reset(&mut self) -> u32 {
+        let dropped = self.frames.len() as u32;
+        self.frames.clear();
+        self.waiting_key = true;
+        self.request_key = true;
+        dropped
+    }
+
+    /// Called by the producer, even while the writer is blocked in write_all.
+    /// Never send dependent frames across a gap created here.
+    fn push(&mut self, job: VideoJob) -> u32 {
+        let wire_bytes = job.data.len() + TCP_VIDEO_FRAME_HEADER;
+        if wire_bytes > MAX_VIDEO_FRAME {
+            return self.reset() + 1;
+        }
+
+        let mut dropped = 0;
+        let queued_bytes: usize = self.frames.iter().map(|f| f.data.len() + TCP_VIDEO_FRAME_HEADER).sum();
+        if self.frames.len() >= MAX_QUEUED_FRAMES
+            || queued_bytes + wire_bytes > MAX_QUEUED_BYTES
+            || self.stale(job.enqueued_us)
+        {
+            dropped = self.reset();
+        }
+        if job.flags & VIDEO_F_KEY != 0 {
+            self.waiting_key = false;
+            self.request_key = false;
+        } else if self.waiting_key {
+            return dropped + 1;
+        }
+        self.frames.push_back(job);
+        dropped
+    }
 }
 
 #[derive(Default)]
@@ -129,14 +179,16 @@ impl TcpVideo {
         if q.closed {
             return Err(data);
         }
-        q.frames.push_back(VideoJob {
-            data,
-            flags,
-            capture_us,
-            enqueued_us: now_us(),
-            frame_id,
-        });
-        self.cv.notify_one();
+        let dropped = q.push(VideoJob { data, flags, capture_us, enqueued_us: now_us(), frame_id });
+        let wake = !q.frames.is_empty() || q.request_key;
+        drop(q);
+        if dropped > 0 {
+            let mut stats = self.stats.lock().unwrap();
+            stats.drops = stats.drops.saturating_add(dropped);
+        }
+        if wake {
+            self.cv.notify_one();
+        }
         Ok(())
     }
 
@@ -191,56 +243,36 @@ impl TcpVideo {
         self.ready.store(true, Relaxed);
         on_ready();
 
-        let mut waiting_key = true;
         let mut hdr = [0u8; 4 + TCP_VIDEO_FRAME_HEADER];
         loop {
-            let job = {
-                let mut q = self.q.lock().unwrap();
-                while q.frames.is_empty() && !q.closed {
+            let mut q = self.q.lock().unwrap();
+            while q.frames.is_empty() && !q.closed && !q.request_key {
+                if q.waiting_key {
+                    let (next, timeout) = self.cv.wait_timeout(q, KEYFRAME_RETRY).unwrap();
+                    q = next;
+                    if timeout.timed_out() && q.waiting_key && !q.closed {
+                        q.request_key = true;
+                    }
+                } else {
                     q = self.cv.wait(q).unwrap();
                 }
-                if q.closed {
-                    break;
-                }
-                let now = now_us();
-                let stale = q.frames.len() >= MAX_QUEUED_FRAMES
-                    || q.frames.front().is_some_and(|f| now.saturating_sub(f.enqueued_us) > MAX_QUEUE_AGE_US);
-                if stale {
-                    if let Some(pos) = q.frames.iter().rposition(|f| (f.flags & VIDEO_F_KEY) != 0) {
-                        if pos > 0 {
-                            q.frames.drain(..pos);
-                            self.stats.lock().unwrap().drops += pos as u32;
-                        }
-                        waiting_key = false;
-                    } else {
-                        let dropped = q.frames.len() as u32;
-                        q.frames.clear();
-                        self.stats.lock().unwrap().drops += dropped;
-                        waiting_key = true;
-                        drop(q);
-                        on_need_keyframe();
-                        continue;
-                    }
-                }
-                q.frames.pop_front()
-            };
-            let Some(job) = job else { continue };
-            let is_key = (job.flags & VIDEO_F_KEY) != 0;
-            if waiting_key && !is_key {
-                self.stats.lock().unwrap().drops += 1;
-                continue;
             }
-            if is_key {
-                waiting_key = false;
+            if q.closed {
+                break;
             }
-            let payload_len = job.data.len();
-            let frame_len = TCP_VIDEO_FRAME_HEADER + payload_len;
-            if frame_len > MAX_VIDEO_FRAME {
-                self.stats.lock().unwrap().drops += 1;
-                waiting_key = true;
+            let dropped = if q.stale(now_us()) { q.reset() } else { 0 };
+            let request_key = std::mem::take(&mut q.request_key);
+            let job = q.frames.pop_front();
+            drop(q);
+            if dropped > 0 {
+                let mut stats = self.stats.lock().unwrap();
+                stats.drops = stats.drops.saturating_add(dropped);
+            }
+            if request_key {
                 on_need_keyframe();
-                continue;
             }
+            let Some(job) = job else { continue };
+            let frame_len = TCP_VIDEO_FRAME_HEADER + job.data.len();
             let t_start = now_us();
             let queue_wait = t_start.saturating_sub(job.enqueued_us);
             hdr[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
@@ -413,5 +445,55 @@ mod tests {
         }
         assert!(last_active && total_frames == 2 && total_drops >= 1 && total_bytes > 0);
         slot.close();
+    }
+}
+
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn frame(id: u32, key: bool, at: u64, size: usize) -> VideoJob {
+        VideoJob {
+            data: vec![0; size],
+            flags: if key { VIDEO_F_KEY } else { 0 },
+            capture_us: at,
+            enqueued_us: at,
+            frame_id: id,
+        }
+    }
+
+    #[test]
+    fn blocked_writer_bounds_queue_and_resumes_at_keyframe() {
+        let mut q = Queue::default();
+        assert_eq!(q.push(frame(1, true, 1, 32)), 0);
+        for id in 2..=3 {
+            assert_eq!(q.push(frame(id, false, id.into(), 32)), 0);
+        }
+        assert_eq!(q.frames.len(), MAX_QUEUED_FRAMES);
+        assert_eq!(q.push(frame(4, false, 4, 32)), 4);
+        assert!(q.frames.is_empty() && q.request_key);
+        for id in 5..100 {
+            assert_eq!(q.push(frame(id, false, id.into(), 32)), 1);
+            assert!(q.frames.is_empty());
+        }
+        assert_eq!(q.push(frame(100, true, 100, 32)), 0);
+        assert_eq!(q.push(frame(101, false, 101, 32)), 0);
+        assert!(!q.request_key);
+        assert_eq!(q.frames.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [100, 101]);
+    }
+
+    #[test]
+    fn queue_drops_aged_frames_and_honors_byte_budget() {
+        let mut q = Queue::default();
+        assert_eq!(q.push(frame(1, true, 1, 32)), 0);
+        assert_eq!(q.push(frame(2, true, 1 + MAX_QUEUE_AGE_US, 32)), 1);
+        assert_eq!(q.frames.front().unwrap().frame_id, 2);
+
+        let near_limit = MAX_QUEUED_BYTES - TCP_VIDEO_FRAME_HEADER;
+        assert_eq!(q.push(frame(3, true, 2 + MAX_QUEUE_AGE_US, near_limit)), 1);
+        assert_eq!(q.frames.front().unwrap().frame_id, 3);
+        assert_eq!(q.push(frame(4, false, 3 + MAX_QUEUE_AGE_US, 1)), 2);
+        assert!(q.frames.is_empty() && q.request_key);
     }
 }

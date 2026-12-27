@@ -44,9 +44,14 @@ private func onMain(_ f: @escaping () -> Void) {
 
 private func jsonCString(_ obj: [String: Any]) -> UnsafeMutablePointer<CChar>? { jsonCString(any: obj) }
 
+// Rust threads (host-discovery on every LAN probe, and the session) have no
+// Objective-C autorelease pool. JSONSerialization parks its writer and a 4 KB
+// buffer there; without a pool they stay for the life of the process.
 private func jsonCString(any obj: Any) -> UnsafeMutablePointer<CChar>? {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-    return strdup(String(decoding: data, as: UTF8.self))
+    autoreleasepool {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return strdup(String(decoding: data, as: UTF8.self))
+    }
 }
 
 private func errorJSON(_ error: Error, when: String) -> UnsafeMutablePointer<CChar>? {
