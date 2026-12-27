@@ -1578,7 +1578,7 @@ impl MainView {
             "video-transport-choice",
             VideoTransport::ALL.iter().map(|t| t.label().to_string()).collect(),
             transport_ix,
-            busy,
+            false,
             &theme,
             cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(t) = VideoTransport::ALL.get(*ix) {
