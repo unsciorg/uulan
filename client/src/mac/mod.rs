@@ -498,38 +498,41 @@ struct MacSession {
     as_screen: Option<AsScreen>,
 }
 
-type ParamsKey = (
-    u16,
-    u16,
-    u16,
-    u32,
-    bool,
-    bool,
-    bool,
-    uulan_core::config::VideoTransport,
-    bool,
-    bool,
-    u32,
-    bool,
-    (bool, Option<crate::session::Screen>),
-);
+#[derive(PartialEq)]
+struct ParamsKey {
+    width: u16,
+    height: u16,
+    fps: u16,
+    bitrate_kbps: u32,
+    hevc: bool,
+    prefer_hevc: bool,
+    chroma_444: bool,
+    video_transport: uulan_core::config::VideoTransport,
+    audio: bool,
+    clipboard: bool,
+    display_id: u32,
+    cursor_in_video: bool,
+    regions: bool,
+    screen: Option<crate::session::Screen>,
+}
 
 fn params_key(p: &uulan_core::net::Params) -> ParamsKey {
-    (
-        p.width,
-        p.height,
-        p.fps,
-        p.bitrate_kbps,
-        p.hevc,
-        p.prefer_hevc,
-        p.chroma_444,
-        p.video_transport,
-        p.audio,
-        p.clipboard,
-        p.display_id,
-        p.cursor_in_video,
-        (p.regions, p.screen),
-    )
+    ParamsKey {
+        width: p.width,
+        height: p.height,
+        fps: p.fps,
+        bitrate_kbps: p.bitrate_kbps,
+        hevc: p.hevc,
+        prefer_hevc: p.prefer_hevc,
+        chroma_444: p.chroma_444,
+        video_transport: p.video_transport,
+        audio: p.audio,
+        clipboard: p.clipboard,
+        display_id: p.display_id,
+        cursor_in_video: p.cursor_in_video,
+        regions: p.regions,
+        screen: p.screen,
+    }
 }
 
 impl MacSession {
