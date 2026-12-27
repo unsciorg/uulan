@@ -260,8 +260,11 @@ impl AdaptiveController {
             if self.baseline_rtt_us == 0 || m.rtt_min_us < self.baseline_rtt_us {
                 self.baseline_rtt_us = m.rtt_min_us;
             } else {
-                // Slow upward drift tracking (5 %).
-                self.baseline_rtt_us = (self.baseline_rtt_us * 19 + m.rtt_min_us) / 20;
+                let threshold = (self.baseline_rtt_us / 2).max(15_000);
+                if m.rtt_min_us.saturating_sub(self.baseline_rtt_us) <= threshold {
+                    // Slow upward drift tracking (5 %) only when not in a standing queue.
+                    self.baseline_rtt_us = (self.baseline_rtt_us * 19 + m.rtt_min_us) / 20;
+                }
             }
         }
         let base = self.baseline_rtt_us;

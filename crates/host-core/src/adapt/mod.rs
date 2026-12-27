@@ -370,6 +370,7 @@ mod tests {
     /// bitrate at the end.
     fn over_link(ask: u32, link: u32) -> (u32, u32, u32, u32) {
         let mut c = AdaptiveController::new(3840, 2160, 144, 144, ask, 0);
+        c.on_report(2_000, 0, 0, 0);
         let mut g = CongestLadder::default();
         let (mut congested, mut late, mut low) = (0, 0, 0);
         for s in 1..=180u64 {
