@@ -1469,7 +1469,7 @@ mod tests {
         let q = lines(sub(&w, "画质"));
         assert_eq!(q[2], "✓超清（约 66 Mbit/s）");
         assert_eq!(q[5..12], ["-", "144 帧", "✓120 帧", "90 帧", "60 帧", "30 帧", "-"]);
-        assert_eq!(q[12..], ["编码 ▸", "4:4:4 清晰文字（办公/代码）", "局部更新（4K 高帧率）（需要新版 Mac 被控端）", "-", "刷新画面"]);
+        assert_eq!(q[12..], ["编码 ▸", "视频传输 ▸", "4:4:4 清晰文字（办公/代码）", "局部更新（4K 高帧率）（需要新版 Mac 被控端）", "-", "刷新画面"]);
         // The connection details are the first lines of 更多.
         let more = lines(sub(&w, "更多"));
         assert!(more[0].starts_with("pc  2560×1440 @120"));
